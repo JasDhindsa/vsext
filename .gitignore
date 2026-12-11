@@ -1,0 +1,12 @@
+node_modules/
+dist/
+dist-test/
+target/
+.tools/
+*.vsix
+extension/native/*
+!extension/native/.gitkeep
+.DS_Store
+extension/README.md
+extension/LICENSE
+extension/docs/

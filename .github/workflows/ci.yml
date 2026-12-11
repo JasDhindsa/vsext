@@ -1,0 +1,50 @@
+name: Build and validate
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: win32-x64, triple: x86_64-pc-windows-msvc, arch: amd64 }
+          - { os: windows-latest, target: win32-arm64, triple: aarch64-pc-windows-msvc, arch: amd64_arm64 }
+          - { os: macos-14, target: darwin-arm64, triple: aarch64-apple-darwin }
+          - { os: macos-14, target: darwin-x64, triple: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
+          components: rustfmt, clippy
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+        with:
+          arch: ${{ matrix.arch }}
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm test
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --target ${{ matrix.triple }} -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target ${{ matrix.triple }}
+      - run: npm run package -- ${{ matrix.target }}
+      - run: node scripts/smoke-native.mjs target/${{ matrix.triple }}/release/workspace-switcher.exe --idle
+        if: matrix.target == 'win32-x64'
+      - run: node scripts/test-host.mjs
+        if: matrix.target == 'win32-x64'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: workspace-switcher-${{ matrix.target }}
+          path: dist/*.vsix

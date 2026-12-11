@@ -1,0 +1,38 @@
+{
+  "name": "native-workspace-switcher",
+  "displayName": "Native Workspace Switcher",
+  "description": "Switch existing VS Code windows from the native menu bar or system tray.",
+  "version": "0.3.22",
+  "publisher": "workspace-switcher",
+  "license": "MIT",
+  "engines": {"vscode": "^1.95.0"},
+  "categories": ["Other"],
+  "keywords": ["workspace", "tray", "menu bar", "windows"],
+  "main": "./dist/extension.js",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {"untrustedWorkspaces": {"supported": true}, "virtualWorkspaces": true},
+  "contributes": {
+    "commands": [
+      {"command": "workspaceSwitcher.pullRequests", "title": "Workspace Switcher: Assigned Pull Requests"},
+      {"command": "workspaceSwitcher.search", "title": "Workspace Switcher: Search Repositories"},
+      {"command": "workspaceSwitcher.clearRecent", "title": "Workspace Switcher: Clear Recent Repositories"},
+      {"command": "workspaceSwitcher.enable", "title": "Workspace Switcher: Enable Native Integration"},
+      {"command": "workspaceSwitcher.disable", "title": "Workspace Switcher: Disable Native Integration"},
+      {"command": "workspaceSwitcher.restart", "title": "Workspace Switcher: Restart Companion"},
+      {"command": "workspaceSwitcher.permissions", "title": "Workspace Switcher: Open Accessibility Settings"}
+    ],
+    "configuration": {
+      "title": "Workspace Switcher",
+      "properties": {
+        "workspaceSwitcher.enabled": {"type": "boolean", "default": false, "scope": "application", "description": "Enable the bundled native menu bar or system tray companion."}
+      }
+    }
+  },
+  "scripts": {
+    "build": "node ../scripts/clean-output.mjs dist && tsc -p tsconfig.json",
+    "lint": "tsc -p tsconfig.json --noEmit",
+    "test": "node ../scripts/clean-output.mjs dist-test && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
+  },
+  "devDependencies": {"@types/node": "^22.10.0", "@types/vscode": "^1.95.0", "typescript": "^5.7.2"}
+}
