@@ -7,9 +7,11 @@ import { downloadAndUnzipVSCode } from "@vscode/test-electron";
 const sandbox = path.join(root, ".tools", "vscode-test");
 const extensionPath =
   process.env.SWITCHER_TEST_EXTENSION ?? path.join(root, "extension");
+const cachePath = path.join(sandbox, "runtime");
+// The VS Code downloader only creates the last directory on a fresh runner.
+await mkdir(cachePath, { recursive: true });
 const executable =
-  process.argv[2] ??
-  (await downloadAndUnzipVSCode({ cachePath: path.join(sandbox, "runtime") }));
+  process.argv[2] ?? (await downloadAndUnzipVSCode({ cachePath }));
 await mkdir(path.join(sandbox, "workspace"), { recursive: true });
 const env = { ...process.env };
 // The isolated editor must not inherit the runner's per-command Git config pairs.
