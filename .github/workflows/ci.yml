@@ -13,8 +13,8 @@ jobs:
         include:
           - { os: windows-latest, target: win32-x64, triple: x86_64-pc-windows-msvc, arch: amd64 }
           - { os: windows-latest, target: win32-arm64, triple: aarch64-pc-windows-msvc, arch: amd64_arm64 }
-          - { os: macos-14, target: darwin-arm64, triple: aarch64-apple-darwin }
-          - { os: macos-14, target: darwin-x64, triple: x86_64-apple-darwin }
+          - { os: macos-15, target: darwin-arm64, triple: aarch64-apple-darwin }
+          - { os: macos-15, target: darwin-x64, triple: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,11 +35,25 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
+      - run: node --test scripts/stage-native.test.mjs scripts/check-release.test.mjs
       - run: cargo fmt --check
       - run: cargo clippy --locked --target ${{ matrix.triple }} -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --release --locked --target ${{ matrix.triple }}
+      - run: npm run native:build -- ${{ matrix.target }}
       - run: npm run package -- ${{ matrix.target }}
+      - name: Verify packaged Mac app
+        if: runner.os == 'macOS'
+        run: |
+          unzip -q "dist/workspace-switcher-${{ matrix.target }}.vsix" -d "$RUNNER_TEMP/check-app"
+          contents="$RUNNER_TEMP/check-app/extension/native/Workspace Switcher.app/Contents"
+          test -x "$contents/MacOS/workspace-switcher"
+          plutil -lint "$contents/Info.plist"
+          sips -s format png "$contents/Resources/Switcher.icns" --out "$RUNNER_TEMP/icon.png"
+          test -s "$RUNNER_TEMP/icon.png"
+      - name: Smoke test the extracted Apple Silicon companion
+        if: matrix.target == 'darwin-arm64'
+        timeout-minutes: 5
+        run: node scripts/smoke-native.mjs "$RUNNER_TEMP/check-app/extension/native/Workspace Switcher.app/Contents/MacOS/workspace-switcher"
       - run: node scripts/smoke-native.mjs target/${{ matrix.triple }}/release/workspace-switcher.exe --idle
         if: matrix.target == 'win32-x64'
       - run: node scripts/test-host.mjs
@@ -47,4 +61,30 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: workspace-switcher-${{ matrix.target }}
+          path: dist/workspace-switcher-${{ matrix.target }}.vsix
+          if-no-files-found: error
+
+  candidates:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: workspace-switcher-*
+          merge-multiple: true
+          path: dist
+      - run: npm run release:check
+      - id: release
+        run: node -p "'version=' + require('./extension/package.json').version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-switcher-${{ steps.release.outputs.version }}-windows-macos
           path: dist/*.vsix
+          if-no-files-found: error

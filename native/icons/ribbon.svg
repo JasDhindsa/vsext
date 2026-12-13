@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="256" height="256">
+  <title>Workspace Switcher</title>
+  <defs>
+    <linearGradient id="back" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="16">
+      <stop stop-color="#8e8e8e"/>
+      <stop offset="1" stop-color="#585858"/>
+    </linearGradient>
+    <linearGradient id="front" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="16">
+      <stop stop-color="#eaeaea"/>
+      <stop offset="1" stop-color="#a2a2a2"/>
+    </linearGradient>
+  </defs>
+  <polygon fill="url(#back)" points="0.45,4.05 3.45,2.4 6.45,11.95 3.45,13.6"/>
+  <polygon fill="url(#front)" points="3.45,13.6 6.5,4.05 9.5,2.4 6.45,11.95"/>
+  <polygon fill="url(#back)" points="6.5,4.05 9.5,2.4 12.55,11.95 9.55,13.6"/>
+  <polygon fill="url(#front)" points="9.55,13.6 12.55,4.05 15.55,2.4 12.55,11.95"/>
+</svg>

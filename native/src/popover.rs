@@ -1,12 +1,14 @@
-use crate::model::{Catalogue, RepositoryRow};
-use crate::theme::{selection_mark, BORDER, DIVIDER, HOVER, MUTED, PANEL, SELECTED, TEXT, WARNING};
+use crate::library::{List, Reorder};
+use crate::model::{Catalogue, RepositoryRow, SavedGroup};
+use crate::theme::{selection_mark, DIVIDER, HOVER, MUTED, PANEL, SELECTED, TEXT, WARNING};
 use eframe::egui::{
-    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Rect, Sense, Stroke, StrokeKind,
+    self, pos2, vec2, Align2, Color32, FontFamily, FontId, Id, Key, Rect, Sense, Stroke,
 };
+use std::collections::HashSet;
 
 pub const WIDTH: f32 = 392.0;
 
-const PANEL_RADIUS: f32 = 12.0;
+pub(crate) const PANEL_RADIUS: f32 = 12.0;
 const OPEN_ROW: f32 = 38.0;
 const RECENT_ROW: f32 = 29.0;
 const HEADER: f32 = 24.0;
@@ -16,7 +18,7 @@ const LIST_TOP: f32 = 4.0;
 const GROUP_GAP: f32 = 8.0;
 const EMPTY_HEIGHT: f32 = 40.0;
 const FOOTER: f32 = 28.0;
-const MAX_HEIGHT: f32 = 480.0;
+pub const HEIGHT: f32 = 420.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -28,9 +30,13 @@ pub struct Popover {
     pub visible: bool,
     pub query: String,
     pub selected: usize,
+    pub reorder: Option<Reorder>,
+    expanded: HashSet<String>,
+    scroll_to_selection: bool,
     focus_search: bool,
     anchor: Option<[f32; 2]>,
-    last_height: f32,
+    pub pulls: crate::pull_panel::Panel,
+    pub showing_pulls: bool,
     pointer_down: bool,
     pointer_x: Option<f32>,
     pub opened_at: Option<std::time::Instant>,
@@ -38,9 +44,23 @@ pub struct Popover {
 }
 pub fn matches(row: &RepositoryRow, query: &str) -> bool {
     let text = format!("{} {} {}", row.name, row.branch, row.detail).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| text.contains(&word.to_lowercase()))
+    query.split_whitespace().all(|raw| {
+        let word = raw.to_lowercase();
+        match word.as_str() {
+            "!dirty" => row.changes.is_some_and(|n| n > 0),
+            "!clean" => row.changes == Some(0),
+            "!ahead" => row.tracking.is_some_and(|t| t.ahead > 0),
+            "!behind" => row.tracking.is_some_and(|t| t.behind > 0),
+            "!pinned" => row.pin_order.is_some(),
+            _ if word.starts_with('@') => {
+                !row.branch.is_empty() && row.branch.to_lowercase().contains(&word[1..])
+            }
+            _ => {
+                text.contains(&word)
+                    || word.starts_with("~/") && row.detail.to_lowercase().starts_with(&word[1..])
+            }
+        }
+    })
 }
 pub fn relative_time(timestamp: Option<u64>, now: u64) -> String {
     let Some(timestamp) = timestamp else {
@@ -55,20 +75,133 @@ pub fn relative_time(timestamp: Option<u64>, now: u64) -> String {
         _ => format!("{}w ago", minutes / 10080),
     }
 }
-fn content_height(open: usize, recent: usize) -> f32 {
-    let groups = usize::from(open > 0) + usize::from(recent > 0);
-    let rows = if groups == 0 {
-        EMPTY_HEIGHT
-    } else {
-        HEADER * groups as f32
-            + OPEN_ROW * open as f32
-            + RECENT_ROW * recent as f32
-            + GROUP_GAP * groups.saturating_sub(1) as f32
-    };
-    (24.0 + SEARCH_HEIGHT + LIST_TOP + rows + LIST_INSET + FOOTER).min(MAX_HEIGHT)
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Group(&'a SavedGroup, bool, usize),
+    Repo {
+        row: &'a RepositoryRow,
+        recent: bool,
+        nested: Option<(usize, usize)>,
+    },
 }
-pub fn height(catalogue: &Catalogue) -> f32 {
-    content_height(catalogue.open.len(), catalogue.recent.len())
+impl Item<'_> {
+    fn drag(self) -> Option<Drag> {
+        match self {
+            Self::Group(_, _, index) => Some(Drag {
+                list: List::Groups,
+                index,
+            }),
+            Self::Repo {
+                nested: Some((group, index)),
+                ..
+            } => Some(Drag {
+                list: List::Members(group),
+                index,
+            }),
+            Self::Repo { row, .. } => row.pin_order.map(|index| Drag {
+                list: List::Pins,
+                index,
+            }),
+        }
+    }
+    fn select(self, context: bool) -> Selection {
+        match self {
+            Self::Group(group, _, _) => Selection {
+                kind: if context {
+                    "workspaceMenu"
+                } else {
+                    "toggleGroup"
+                },
+                id: group.name.clone(),
+            },
+            Self::Repo { row, recent, .. } => Selection {
+                kind: match (recent, context) {
+                    (true, true) => "recentBranches",
+                    (false, true) => "branches",
+                    (true, false) => "recent",
+                    (false, false) => "open",
+                },
+                id: row.id.clone(),
+            },
+        }
+    }
+}
+type Section<'a> = (&'static str, Vec<Item<'a>>);
+fn sections<'a>(
+    catalogue: &'a Catalogue,
+    query: &str,
+    expanded: &HashSet<String>,
+) -> [Section<'a>; 4] {
+    let mut sections: [Section; 4] = [
+        ("Pinned", vec![]),
+        ("Saved Workspaces", vec![]),
+        ("Open Repositories", vec![]),
+        ("Recent Repositories", vec![]),
+    ];
+    let mut nested_ids = HashSet::new();
+    let searching = !query.trim().is_empty();
+    for (gi, group) in catalogue.groups.iter().enumerate() {
+        let name = group.name.to_lowercase();
+        if !query
+            .split_whitespace()
+            .all(|word| name.contains(&word.to_lowercase()))
+        {
+            continue;
+        }
+        let show = expanded.contains(&group.name);
+        sections[1].1.push(Item::Group(group, show, gi));
+        if show {
+            for (mi, row) in group.members.iter().enumerate() {
+                let recent = row.last_opened.is_some();
+                nested_ids.insert((recent, row.id.as_str()));
+                sections[1].1.push(Item::Repo {
+                    row,
+                    recent,
+                    nested: Some((gi, mi)),
+                });
+            }
+        }
+    }
+    for (rows, recent) in [(&catalogue.open, false), (&catalogue.recent, true)] {
+        for row in rows.iter().filter(|row| matches(row, query)) {
+            if row.pin_order.is_none() && nested_ids.contains(&(recent, row.id.as_str())) {
+                continue;
+            }
+            let index = if row.pin_order.is_some() {
+                0
+            } else if recent {
+                3
+            } else {
+                2
+            };
+            sections[index].1.push(Item::Repo {
+                row,
+                recent,
+                nested: None,
+            });
+        }
+    }
+    // Saved folders can outlive Recent. Search covers them even while folded.
+    if searching {
+        for row in catalogue.groups.iter().flat_map(|g| &g.members) {
+            if row.last_opened == Some(0)
+                && row.pin_order.is_none()
+                && matches(row, query)
+                && nested_ids.insert((true, row.id.as_str()))
+            {
+                sections[1].1.push(Item::Repo {
+                    row,
+                    recent: true,
+                    nested: None,
+                });
+            }
+        }
+    }
+    sections[0].1.sort_by_key(|item| match item {
+        Item::Repo { row, .. } => row.pin_order,
+        _ => None,
+    });
+    sections
 }
 pub fn position(anchor: [f32; 2], size: [f32; 2], screen: [f32; 2]) -> egui::Pos2 {
     let x = (anchor[0] - size[0] * 0.5).clamp(0.0, (screen[0] - size[0]).max(0.0));
@@ -79,9 +212,52 @@ pub fn position(anchor: [f32; 2], size: [f32; 2], screen: [f32; 2]) -> egui::Pos
     };
     pos2(x, y.clamp(0.0, (screen[1] - size[1]).max(0.0)))
 }
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Outline {
+    pub panel: Rect,
+    pub caret: Option<[egui::Pos2; 3]>,
+}
+
 impl Popover {
-    fn resize(&mut self, ctx: &egui::Context, h: f32) {
-        self.last_height = h;
+    pub(crate) fn outline(&self, bounds: Rect) -> Outline {
+        let panel = Rect::from_min_max(
+            bounds.min + vec2(8.0, if self.pointer_down { 8.0 } else { 16.0 }),
+            bounds.max - vec2(8.0, if self.pointer_down { 16.0 } else { 8.0 }),
+        );
+        let caret = self.pointer_x.map(|x| {
+            let (edge, direction) = if self.pointer_down {
+                (panel.bottom(), 1.0)
+            } else {
+                (panel.top(), -1.0)
+            };
+            let base = edge - direction * 1.5;
+            [
+                pos2(x - 8.5, base),
+                pos2(x, edge + direction * 8.0),
+                pos2(x + 8.5, base),
+            ]
+        });
+        Outline { panel, caret }
+    }
+
+    pub fn reveal_group(&mut self, catalogue: &Catalogue, name: String) {
+        self.query.clear();
+        self.expanded.insert(name.clone());
+        self.selected = sections(catalogue, "", &self.expanded)
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .position(|r| matches!(r,Item::Group(g,..) if g.name==name))
+            .unwrap_or(0);
+        self.scroll_to_selection = true;
+    }
+    pub fn searching_pulls(&self) -> bool {
+        crate::pull_panel::smart_query(&self.query)
+    }
+    pub fn centered(&self) -> bool {
+        self.anchor.is_none()
+    }
+    fn place(&mut self, ctx: &egui::Context) {
+        let h = HEIGHT;
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, h)));
         if let Some(anchor) = self.anchor {
             let (scale, screen) = ctx.input(|i| {
@@ -100,6 +276,12 @@ impl Popover {
                 [screen.x, screen.y],
             )));
         } else {
+            let screen = ctx.input(|i| i.viewport().monitor_size.unwrap_or(vec2(1920., 1080.)));
+            let center = (screen - vec2(WIDTH, h)) * 0.5;
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2(
+                center.x.max(0.),
+                center.y.max(0.),
+            )));
             self.pointer_down = cfg!(windows);
             self.pointer_x = None;
         }
@@ -113,17 +295,26 @@ impl Popover {
     ) {
         self.visible = true;
         self.query.clear();
-        self.selected = catalogue.open.iter().position(|r| r.active).unwrap_or(0);
+        self.expanded
+            .retain(|name| catalogue.groups.iter().any(|g| &g.name == name));
+        let entries = sections(catalogue, "", &self.expanded);
+        self.selected = entries
+            .iter()
+            .flat_map(|(_, rows)| rows)
+            .position(|r| matches!(r,Item::Repo{row,..} if row.active))
+            .unwrap_or(0);
         self.anchor = anchor;
         self.focus_search = search;
         self.opened_at = Some(std::time::Instant::now());
-        self.resize(ctx, height(catalogue));
+        self.showing_pulls = false;
+        self.place(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         ctx.request_repaint();
     }
     pub fn hide(&mut self, ctx: &egui::Context) {
         self.visible = false;
+        self.showing_pulls = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
     pub fn pull_refreshing(&self) -> bool {
@@ -132,7 +323,7 @@ impl Popover {
     }
     pub fn ui(
         &mut self,
-        ctx: &egui::Context,
+        root: &mut egui::Ui,
         catalogue: &Catalogue,
         status: Option<&str>,
         now: u64,
@@ -141,8 +332,14 @@ impl Popover {
         if !self.visible {
             return None;
         }
+        let ctx = &root.ctx().clone();
         if !blocked && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            self.hide(ctx);
+            if std::mem::take(&mut self.showing_pulls) {
+                self.focus_search = true;
+                ctx.request_repaint();
+            } else {
+                self.hide(ctx);
+            }
             return None;
         }
         if !blocked && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
@@ -151,13 +348,10 @@ impl Popover {
         let mut activate = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                let bounds = ui.max_rect();
-                let panel = Rect::from_min_max(
-                    bounds.min + vec2(8.0, if self.pointer_down { 8.0 } else { 16.0 }),
-                    bounds.max - vec2(8.0, if self.pointer_down { 16.0 } else { 8.0 }),
-                );
+            .show(root, |ui| {
+                let Outline { panel, caret } = self.outline(ui.max_rect());
                 let p = ui.painter();
+                #[cfg(not(windows))]
                 for (spread, alpha) in [(5.0, 6), (3.0, 9), (1.0, 14)] {
                     p.rect_filled(
                         panel.translate(vec2(0.0, 2.5)).expand(spread),
@@ -166,29 +360,19 @@ impl Popover {
                     );
                 }
                 p.rect_filled(panel, PANEL_RADIUS, PANEL);
-                p.rect_stroke(
-                    panel,
-                    PANEL_RADIUS,
-                    Stroke::new(1.0_f32, BORDER),
-                    StrokeKind::Inside,
-                );
-                let x = self.pointer_x.unwrap_or(panel.center().x);
-                let edge = if self.pointer_down {
-                    panel.bottom()
-                } else {
-                    panel.top()
-                };
-                let base = edge + if self.pointer_down { -1.5 } else { 1.5 };
-                let tip = edge + if self.pointer_down { 8.0 } else { -8.0 };
-                let caret = vec![pos2(x - 8.5, base), pos2(x, tip), pos2(x + 8.5, base)];
-                p.add(egui::Shape::convex_polygon(
-                    caret.clone(),
-                    PANEL,
-                    Stroke::NONE,
-                ));
-                p.add(egui::Shape::line(caret, Stroke::new(1.0_f32, BORDER)));
+                if let Some(points) = caret {
+                    p.add(egui::Shape::convex_polygon(
+                        points.to_vec(),
+                        PANEL,
+                        Stroke::NONE,
+                    ));
+                }
+                if self.showing_pulls {
+                    activate = self.pulls.ui(ui, panel, now, None);
+                    return;
+                }
                 let search = Rect::from_min_size(panel.min, vec2(panel.width(), SEARCH_HEIGHT));
-                let search_id = Id::new("workspace-search");
+                let search_id = Id::unique("workspace-search");
                 let center = search.left_center() + vec2(22.0, -1.0);
                 search_icon(p, center);
                 let shortcut = if cfg!(target_os = "macos") {
@@ -215,9 +399,9 @@ impl Popover {
                         .interactive(!blocked)
                         .font(FontId::proportional(14.0))
                         .text_color(TEXT)
-                        .vertical_align(egui::Align::Center)
+                        .align(Align2::LEFT_CENTER)
                         .margin(egui::Margin::ZERO)
-                        .frame(false)
+                        .frame(egui::Frame::NONE)
                         .hint_text(
                             egui::RichText::new("Search workspaces…")
                                 .color(MUTED)
@@ -232,19 +416,16 @@ impl Popover {
                     self.selected = 0;
                 }
                 rule(ui.painter(), search, search.bottom());
-                let open: Vec<_> = catalogue
-                    .open
-                    .iter()
-                    .filter(|row| matches(row, &self.query))
-                    .collect();
-                let recent: Vec<_> = catalogue
-                    .recent
-                    .iter()
-                    .filter(|row| matches(row, &self.query))
-                    .collect();
-                let count = open.len() + recent.len();
+                if !blocked && self.searching_pulls() {
+                    activate = self
+                        .pulls
+                        .ui(ui, panel, now, Some((&self.query, edit.changed())));
+                    return;
+                }
+                let groups = sections(catalogue, &self.query, &self.expanded);
+                let count = groups.iter().map(|(_, rows)| rows.len()).sum::<usize>();
                 self.selected = self.selected.min(count.saturating_sub(1));
-                let mut navigation = false;
+                let mut navigation = std::mem::take(&mut self.scroll_to_selection);
                 if count > 0 && !blocked {
                     if ctx.input(|input| input.key_pressed(Key::ArrowDown)) {
                         self.selected = (self.selected + 1) % count;
@@ -254,10 +435,6 @@ impl Popover {
                         self.selected = (self.selected + count - 1) % count;
                         navigation = true;
                     }
-                }
-                let height = content_height(open.len(), recent.len());
-                if self.last_height != height {
-                    self.resize(ctx, height);
                 }
                 let footer_top = panel.bottom() - FOOTER;
                 let content = Rect::from_min_max(
@@ -283,11 +460,21 @@ impl Popover {
                                     },
                                 );
                             }
+                            if egui::DragAndDrop::has_payload_of_type::<Drag>(ctx) {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                if let Some(pos) =
+                                    ctx.pointer_interact_pos().filter(|p| content.contains(*p))
+                                {
+                                    let delta = (content.top() + 20. - pos.y).max(0.)
+                                        - (pos.y - content.bottom() + 20.).max(0.);
+                                    if delta != 0. {
+                                        ui.scroll_with_delta(vec2(0., delta * 0.45));
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            }
                             let mut ordinal = 0;
-                            for (rows, all_rows, is_recent, label) in [
-                                (&open, &catalogue.open, false, "Open Workspaces"),
-                                (&recent, &catalogue.recent, true, "Recent Workspaces"),
-                            ] {
+                            for (label, rows) in &groups {
                                 if rows.is_empty() {
                                     continue;
                                 }
@@ -295,39 +482,47 @@ impl Popover {
                                     ui.add_space(GROUP_GAP);
                                 }
                                 section(ui, label);
-                                for row in rows {
-                                    let duplicate = all_rows
-                                        .iter()
-                                        .filter(|other| other.name == row.name)
-                                        .count()
-                                        > 1;
-                                    let response = workspace_row(
-                                        ui,
-                                        row,
-                                        is_recent,
-                                        self.selected == ordinal,
-                                        now,
-                                        duplicate,
-                                    );
-                                    if (navigation || edit.changed()) && self.selected == ordinal {
+                                for &item in rows {
+                                    let selected = self.selected == ordinal;
+                                    let response = match item {
+                                        Item::Group(group, expanded, _) => {
+                                            group_row(ui, group, expanded, selected)
+                                        }
+                                        Item::Repo {
+                                            row,
+                                            recent,
+                                            nested,
+                                        } => {
+                                            let nested = nested.is_some();
+                                            let duplicate = nested
+                                                || catalogue
+                                                    .open
+                                                    .iter()
+                                                    .chain(&catalogue.recent)
+                                                    .filter(|other| other.name == row.name)
+                                                    .nth(1)
+                                                    .is_some();
+                                            workspace_row(
+                                                ui, row, recent, selected, now, duplicate, nested,
+                                            )
+                                        }
+                                    };
+                                    if !blocked && self.query.trim().is_empty() {
+                                        if let Some(drag) = item.drag() {
+                                            if let Some(change) = drag.interact(ui, &response) {
+                                                self.reorder = Some(change);
+                                                self.selected = ordinal;
+                                            }
+                                        }
+                                    }
+                                    if (navigation || edit.changed()) && selected {
                                         response.scroll_to_me(Some(egui::Align::Center));
                                     }
-                                    if !blocked && response.clicked() {
-                                        activate = Some(Selection {
-                                            kind: if is_recent { "recent" } else { "open" },
-                                            id: row.id.clone(),
-                                        });
-                                    }
-                                    if !blocked && response.secondary_clicked() {
+                                    if !blocked
+                                        && (response.clicked() || response.secondary_clicked())
+                                    {
                                         self.selected = ordinal;
-                                        activate = Some(Selection {
-                                            kind: if is_recent {
-                                                "recentBranches"
-                                            } else {
-                                                "branches"
-                                            },
-                                            id: row.id.clone(),
-                                        });
+                                        activate = Some(item.select(response.secondary_clicked()));
                                     }
                                     ordinal += 1;
                                 }
@@ -347,15 +542,37 @@ impl Popover {
                         panel.width() - 32.0,
                     );
                 } else {
-                    if count > 0 {
-                        p.text(
-                            footer,
-                            Align2::LEFT_CENTER,
-                            "Right-click for branches",
-                            FontId::proportional(11.5),
-                            MUTED,
-                        );
+                    let rect = Rect::from_min_size(footer - vec2(8.0, 11.0), vec2(126.0, 22.0));
+                    let groups_button = ui.interact(
+                        rect,
+                        Id::unique("groups"),
+                        if blocked {
+                            Sense::hover()
+                        } else {
+                            Sense::click()
+                        },
+                    );
+                    groups_button.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, !blocked, "New workspace")
+                    });
+                    let hovered = groups_button.hovered() || groups_button.has_focus();
+                    if hovered {
+                        p.rect_filled(rect, 5.0, HOVER);
                     }
+                    p.text(
+                        footer,
+                        Align2::LEFT_CENTER,
+                        "+ New workspace",
+                        FontId::proportional(11.5),
+                        if hovered { TEXT } else { MUTED },
+                    );
+                    if !blocked && groups_button.clicked() {
+                        activate = Some(Selection {
+                            kind: "groups",
+                            id: String::new(),
+                        });
+                    }
+                    groups_button.on_hover_text("Save a collection of repositories");
                     let label = catalogue.assigned_pull_request_count.map_or_else(
                         || "Pull Requests".into(),
                         |count| format!("Pull Requests · {count}"),
@@ -376,7 +593,7 @@ impl Popover {
                     );
                     let response = ui.interact(
                         rect,
-                        Id::new("assigned-pull-requests"),
+                        Id::unique("assigned-pull-requests"),
                         if blocked {
                             Sense::hover()
                         } else {
@@ -384,11 +601,7 @@ impl Popover {
                         },
                     );
                     response.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            !blocked,
-                            format!("Assigned {label}"),
-                        )
+                        egui::WidgetInfo::labeled(egui::Role::Button, !blocked, label.clone())
                     });
                     let p = ui.painter();
                     let highlighted = response.hovered() || response.has_focus();
@@ -411,13 +624,14 @@ impl Popover {
                             id: String::new(),
                         });
                     }
-                    response
-                        .on_hover_text("Assigned pull requests across open and recent workspaces");
+                    response.on_hover_text(
+                        "Assigned PRs and review requests across open and recent workspaces",
+                    );
                     let refreshing = self.pull_refreshing();
                     let enabled = !blocked && !refreshing;
                     let refresh = ui.interact(
                         refresh_rect,
-                        Id::new("refresh-assigned-pulls"),
+                        Id::unique("refresh-assigned-pulls"),
                         if enabled {
                             Sense::click()
                         } else {
@@ -426,9 +640,9 @@ impl Popover {
                     );
                     refresh.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             enabled,
-                            "Refresh assigned pull requests",
+                            "Refresh pull requests",
                         )
                     });
                     let highlighted = refresh.hovered() || refresh.has_focus();
@@ -458,35 +672,166 @@ impl Popover {
                         });
                     }
                     refresh.on_hover_text(if refreshing {
-                        "Refreshing assigned pull requests…"
+                        "Refreshing pull requests…"
                     } else {
-                        "Refresh assigned pull requests"
+                        "Refresh pull requests"
                     });
                 }
                 if !blocked
                     && activate.is_none()
                     && !ctx.memory(|memory| {
-                        memory.has_focus(Id::new("assigned-pull-requests"))
-                            || memory.has_focus(Id::new("refresh-assigned-pulls"))
+                        memory.has_focus(Id::unique("groups"))
+                            || memory.has_focus(Id::unique("assigned-pull-requests"))
+                            || memory.has_focus(Id::unique("refresh-assigned-pulls"))
                     })
                     && ctx.input(|input| input.key_pressed(Key::Enter))
                 {
-                    if let Some(row) = open.iter().chain(recent.iter()).nth(self.selected) {
-                        activate = Some(Selection {
-                            kind: if self.selected < open.len() {
-                                "open"
-                            } else {
-                                "recent"
-                            },
-                            id: row.id.clone(),
-                        });
+                    if let Some(item) = groups.iter().flat_map(|(_, rows)| rows).nth(self.selected)
+                    {
+                        activate = Some(item.select(false));
                     }
                 }
             });
+        if activate.as_ref().is_some_and(|s| s.kind == "back") {
+            self.showing_pulls = false;
+            self.focus_search = true;
+            ctx.request_repaint();
+            return None;
+        }
+        if let Some(selection) = activate.as_ref().filter(|s| s.kind == "toggleGroup") {
+            if !self.expanded.remove(&selection.id) {
+                self.expanded.insert(selection.id.clone());
+            }
+            ctx.request_repaint();
+            return None;
+        }
         activate
     }
 }
-fn refresh_icon(painter: &egui::Painter, center: egui::Pos2, angle: f32, color: Color32) {
+#[derive(Clone, Copy)]
+struct Drag {
+    list: List,
+    index: usize,
+}
+impl Drag {
+    fn interact(self, ui: &egui::Ui, response: &egui::Response) -> Option<Reorder> {
+        let ctx = ui.ctx();
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            response.dnd_set_drag_payload(self);
+        }
+        let rect = response.rect;
+        let indent = if matches!(self.list, List::Members(_)) {
+            20.
+        } else {
+            0.
+        };
+        if response.hovered() || response.dragged() {
+            let center = rect.left_center() + vec2(indent + 16., 0.);
+            let p = ui.painter();
+            p.rect_filled(Rect::from_center_size(center, vec2(19., 17.)), 3., HOVER);
+            for x in [-2., 2.] {
+                for y in [-4., 0., 4.] {
+                    p.circle_filled(center + vec2(x, y), 1.1, MUTED);
+                }
+            }
+            if response.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+        let source = response.dnd_hover_payload::<Drag>()?;
+        if source.list != self.list || source.index == self.index {
+            return None;
+        }
+        let after = ctx.pointer_interact_pos()?.y >= rect.center().y;
+        let to = self.index + usize::from(after) - usize::from(source.index < self.index);
+        if source.index == to {
+            return None;
+        }
+        let y = if after {
+            rect.bottom() - 1.
+        } else {
+            rect.top() + 1.
+        };
+        ui.painter().line_segment(
+            [
+                pos2(rect.left() + indent + 4., y),
+                pos2(rect.right() - 4., y),
+            ],
+            Stroke::new(2.0_f32, crate::theme::ACCENT),
+        );
+        response.dnd_release_payload::<Drag>()?;
+        Some(Reorder {
+            list: self.list,
+            from: source.index,
+            to,
+        })
+    }
+}
+fn group_row(
+    ui: &mut egui::Ui,
+    group: &SavedGroup,
+    expanded: bool,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), RECENT_ROW),
+        Sense::click_and_drag(),
+    );
+    let count = group.members.len();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            true,
+            selected,
+            format!(
+                "{} · {count} repositories · {}",
+                group.name,
+                if expanded { "expanded" } else { "collapsed" }
+            ),
+        )
+    });
+    let p = ui.painter();
+    if selected || response.hovered() {
+        p.rect_filled(rect, 7.0, if selected { SELECTED } else { HOVER });
+    }
+    if selected {
+        selection_mark(p, rect);
+    }
+    let center = rect.left_center() + vec2(16.0, 0.0);
+    let rotation = egui::emath::Rot2::from_angle(if expanded {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    });
+    p.add(egui::Shape::line(
+        [vec2(-2.0, -4.0), vec2(2.0, 0.0), vec2(-2.0, 4.0)]
+            .map(|v| center + rotation * v)
+            .to_vec(),
+        Stroke::new(1.5_f32, MUTED),
+    ));
+    line(
+        p,
+        rect.left_center() + vec2(33.0, 0.0),
+        &group.name,
+        semibold(13.5),
+        TEXT,
+        rect.width() - 116.0,
+    );
+    p.text(
+        rect.right_center() - vec2(8.0, 0.0),
+        Align2::RIGHT_CENTER,
+        format!("{count} {}", if count == 1 { "repo" } else { "repos" }),
+        FontId::proportional(11.5),
+        MUTED,
+    );
+    response.on_hover_text(format!("{}\nRight-click to open all or edit", group.name))
+}
+pub(crate) fn refresh_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    angle: f32,
+    color: Color32,
+) {
     let rotate = egui::emath::Rot2::from_angle(angle);
     let stroke = Stroke::new(1.3_f32, color);
     let arc = (0..=24)
@@ -517,7 +862,7 @@ pub(crate) fn search_icon(painter: &egui::Painter, center: egui::Pos2) {
     painter.circle_stroke(center, 5.0, stroke);
     painter.line_segment([center + vec2(3.7, 3.7), center + vec2(7.0, 7.0)], stroke);
 }
-fn rule(painter: &egui::Painter, rect: Rect, y: f32) {
+pub(crate) fn rule(painter: &egui::Painter, rect: Rect, y: f32) {
     painter.line_segment(
         [pos2(rect.left() + 1.0, y), pos2(rect.right() - 1.0, y)],
         Stroke::new(0.75_f32, DIVIDER),
@@ -570,17 +915,23 @@ fn workspace_row(
     selected: bool,
     now: u64,
     duplicate: bool,
+    nested: bool,
 ) -> egui::Response {
+    let compact = recent && row.pin_order.is_none();
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             ui.available_width(),
-            if recent { RECENT_ROW } else { OPEN_ROW },
+            if compact { RECENT_ROW } else { OPEN_ROW },
         ),
-        Sense::click(),
+        if nested || row.pin_order.is_some() {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        },
     );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             true,
             selected,
             format!("{} {} {}", row.name, row.branch, row.detail),
@@ -601,12 +952,13 @@ fn workspace_row(
     if selected {
         selection_mark(p, rect);
     }
+    let indent = if nested { 20.0 } else { 0.0 };
     folder(
         p,
-        pos2(rect.left() + 8.0, rect.center().y - 6.5),
+        pos2(rect.left() + indent + 8.0, rect.center().y - 6.5),
         if selected { TEXT } else { MUTED },
     );
-    let left = rect.left() + 33.0;
+    let left = rect.left() + indent + 33.0;
     let right = rect.right() - 8.0;
     let reserve = if recent {
         60.0
@@ -615,43 +967,89 @@ fn workspace_row(
     } else {
         0.0
     };
+    let dirty = row.changes.unwrap_or(0) > 0;
+    let mut sync = Vec::new();
+    if let Some(tracking) = row.tracking {
+        if tracking.ahead > 0 {
+            sync.push(format!("↑{}", tracking.ahead));
+        }
+        if tracking.behind > 0 {
+            sync.push(format!("↓{}", tracking.behind));
+        }
+    }
+    let sync = sync.join(" ");
+    let y = if compact {
+        rect.center().y
+    } else {
+        rect.top() + 10.5
+    };
+    let available = right - reserve - left;
+    let extra = if compact && !sync.is_empty() {
+        p.layout_no_wrap(sync.clone(), FontId::proportional(11.5), MUTED)
+            .size()
+            .x
+            + 10.0
+    } else {
+        0.0
+    };
+    let name_width = available - extra - if dirty { 12.0 } else { 0.0 };
     let mut elided = line(
         p,
-        pos2(
-            left,
-            if recent {
-                rect.center().y
-            } else {
-                rect.top() + 10.5
-            },
-        ),
+        pos2(left, y),
         &row.name,
         semibold(13.5),
         TEXT,
-        right - reserve - left,
+        name_width,
     );
+    let end = left
+        + p.layout_no_wrap(row.name.clone(), semibold(13.5), TEXT)
+            .size()
+            .x
+            .min(name_width);
+    if dirty {
+        p.circle_filled(pos2(end + 7.0, y), 2.4, WARNING);
+    }
     if recent {
         p.text(
             pos2(right, rect.center().y),
             Align2::RIGHT_CENTER,
-            relative_time(row.last_opened, now),
+            if row.last_opened == Some(0) {
+                String::new()
+            } else {
+                relative_time(row.last_opened, now)
+            },
             FontId::proportional(11.5),
             MUTED,
         );
+    }
+    if compact {
+        if !sync.is_empty() {
+            p.text(
+                pos2(end + if dirty { 16.0 } else { 8.0 }, y),
+                Align2::LEFT_CENTER,
+                &sync,
+                FontId::proportional(11.5),
+                MUTED,
+            );
+        }
     } else {
-        let y = rect.top() + 27.0;
-        let text = match (row.branch.is_empty(), row.detail.is_empty()) {
-            (true, _) => row.detail.clone(),
-            (_, true) => row.branch.clone(),
-            _ => format!("{}  ·  {}", row.branch, row.detail),
-        };
+        let branch_label = [row.branch.as_str(), sync.as_str()]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ");
+        let text = [branch_label.as_str(), &row.detail]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
         elided |= line(
             p,
-            pos2(left, y),
+            pos2(left, rect.top() + 27.0),
             &text,
             FontId::proportional(11.5),
             MUTED,
-            right - reserve - left,
+            available,
         );
         if let Some(count) = row.branch_count {
             let badge_color = MUTED;
@@ -671,12 +1069,15 @@ fn workspace_row(
             );
         }
     }
-    if elided || duplicate {
-        response.on_hover_text(if recent {
-            format!("Reopen {}", row.detail)
-        } else {
-            row.detail.clone()
-        })
+    if elided || duplicate || dirty || !sync.is_empty() {
+        let mut tooltip = vec![row.detail.clone()];
+        if dirty {
+            tooltip.push("Uncommitted changes".into());
+        }
+        if let Some(t) = row.tracking.filter(|_| !sync.is_empty()) {
+            tooltip.push(format!("{} ahead · {} behind upstream", t.ahead, t.behind));
+        }
+        response.on_hover_text(tooltip.join("\n"))
     } else {
         response
     }
@@ -784,11 +1185,269 @@ pub fn fonts(ctx: &egui::Context) {
 mod tests {
     use super::*;
     #[test]
-    fn right_click_requests_branches_without_opening_a_workspace() {
+    fn filters_combine_without_guessing_missing_git_state() {
+        let mut row = crate::preview_catalogue().open[0].clone();
+        assert!(!matches(&row, "!clean"));
+        assert!(!matches(&row, "!dirty"));
+        row.changes = Some(3);
+        row.pin_order = Some(0);
+        row.tracking = Some(crate::model::Tracking {
+            ahead: 2,
+            behind: 1,
+        });
+        assert!(matches(&row, "agent @MAIN !dirty !pinned !ahead !behind"));
+        assert!(!matches(&row, "@agent"));
+        row.changes = Some(0);
+        assert!(matches(&row, "!clean"));
+        assert!(!matches(&row, "!dirty"));
+    }
+
+    #[test]
+    fn drag_reorders_pins_groups_and_members_without_opening_them() {
+        use egui::{Event, PointerButton};
+        for (list, start, end) in [
+            (List::Pins, 108., 156.),
+            (List::Groups, 102., 140.),
+            (List::Members(0), 137., 184.),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.global_style_mut(|s| s.spacing.item_spacing = vec2(0., 0.));
+            fonts(&ctx);
+            let mut data = crate::preview_catalogue();
+            let mut popover = Popover {
+                visible: true,
+                ..Default::default()
+            };
+            if list == List::Pins {
+                data.open[0].pin_order = Some(1);
+                data.recent[0].pin_order = Some(0);
+                let sorted = sections(&data, "", &HashSet::new());
+                assert_eq!(sorted[0].1[0].select(false).kind, "recent");
+            } else {
+                for name in ["Team", "Side"] {
+                    data.groups.push(SavedGroup {
+                        name: name.into(),
+                        members: data.open[..2].to_vec(),
+                    });
+                }
+                if matches!(list, List::Members(_)) {
+                    popover.expanded.insert("Team".into());
+                }
+            }
+            let mut frame = |events| {
+                let _ = crate::test_frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(WIDTH, HEIGHT),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        assert!(popover.ui(root, &data, None, 0, false).is_none());
+                    },
+                );
+            };
+            let pos = |y| pos2(66., y);
+            let button = |y, pressed| Event::PointerButton {
+                pos: pos(y),
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![]);
+            frame(vec![Event::PointerMoved(pos(start)), button(start, true)]);
+            frame(vec![Event::PointerMoved(pos(start + 9.))]);
+            frame(vec![Event::PointerMoved(pos(end))]);
+            frame(vec![button(end, false)]);
+            assert_eq!(
+                popover.reorder,
+                Some(Reorder {
+                    list,
+                    from: 0,
+                    to: 1
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_open_and_closed_results_keep_their_original_actions() {
+        let mut data = crate::preview_catalogue();
+        data.open[1].pin_order = Some(0);
+        data.recent[0].pin_order = Some(1);
+        let groups = sections(&data, "", &HashSet::new());
+        assert_eq!(groups[0].1.len(), 2);
+        assert_eq!(groups[0].1[0].select(false).kind, "open");
+        assert_eq!(groups[0].1[1].select(false).kind, "recent");
+        assert_eq!(groups[2].1.len(), 2);
+        assert_eq!(groups[3].1.len(), 4);
+        let filtered = sections(&data, "sample-portfolio", &HashSet::new());
+        assert_eq!(filtered[0].1.len(), 1);
+        assert!(filtered[3].1.is_empty());
+    }
+    #[test]
+    fn long_workspace_list_scrolls_without_resizing_the_panel() {
         let ctx = egui::Context::default();
-        let mut style = (*ctx.style()).clone();
+        ctx.global_style_mut(|s| s.spacing.item_spacing = vec2(0.0, 0.0));
+        fonts(&ctx);
+        let mut data = crate::preview_catalogue();
+        let template = data.open[0].clone();
+        data.open = (0..24)
+            .map(|i| RepositoryRow {
+                id: i.to_string(),
+                name: format!("Repo {i}"),
+                ..template.clone()
+            })
+            .collect();
+        let mut popover = Popover {
+            visible: true,
+            ..Default::default()
+        };
+        let mut frame = |events| {
+            let output = crate::test_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, HEIGHT))),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    popover.ui(root, &data, None, 0, false);
+                },
+            );
+            assert!(!output
+                .viewport_output
+                .values()
+                .flat_map(|v| &v.commands)
+                .any(|c| matches!(c, egui::ViewportCommand::InnerSize(_))));
+            let y = |label: &str| {
+                output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                    _ => None,
+                })
+            };
+            (
+                y("Repo 4"),
+                y("+ New workspace"),
+                y("Ctrl+K").or_else(|| y("⌘K")),
+            )
+        };
+        let pos = pos2(100.0, 130.0);
+        frame(vec![egui::Event::PointerMoved(pos)]);
+        let before = frame(vec![]);
+        frame(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            delta: vec2(0.0, -90.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let after = frame(vec![]);
+        assert!(after.0.unwrap() < before.0.unwrap());
+        assert_eq!(before.1.unwrap(), after.1.unwrap());
+        assert_eq!(before.2.unwrap(), after.2.unwrap());
+    }
+    #[test]
+    fn workspace_expands_inline_and_routes_members_without_duplicate_rows() {
+        use egui::{Event, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.spacing.item_spacing = vec2(0.0, 0.0));
+        fonts(&ctx);
+        let mut data = crate::preview_catalogue();
+        data.open.truncate(1);
+        data.recent.truncate(1);
+        data.groups.push(SavedGroup {
+            name: "Team".into(),
+            members: vec![data.open[0].clone(), data.recent[0].clone()],
+        });
+        let mut popover = Popover {
+            visible: true,
+            ..Default::default()
+        };
+        let mut frame = |events| {
+            let mut selected = None;
+            let _ = crate::test_frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, 375.0))),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    selected = popover.ui(root, &data, None, 0, false);
+                },
+            );
+            (selected, popover.expanded.contains("Team"))
+        };
+        let click = |y, button| {
+            let pos = pos2(90.0, y);
+            let mut events = vec![Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            events
+        };
+        let top = 16.0 + SEARCH_HEIGHT + LIST_TOP + HEADER;
+        let header = top + RECENT_ROW / 2.0;
+        let first = top + RECENT_ROW + OPEN_ROW / 2.0;
+        let second = top + RECENT_ROW + OPEN_ROW + RECENT_ROW / 2.0;
+        assert_eq!(frame(vec![]), (None, false));
+        assert_eq!(frame(click(header, PointerButton::Primary)), (None, true));
+        frame(vec![]);
+        assert_eq!(
+            frame(click(first, PointerButton::Primary)).0.unwrap(),
+            Selection {
+                kind: "open",
+                id: data.open[0].id.clone()
+            }
+        );
+        assert_eq!(
+            frame(click(second, PointerButton::Secondary))
+                .0
+                .unwrap()
+                .kind,
+            "recentBranches"
+        );
+        assert_eq!(
+            frame(click(second, PointerButton::Primary)).0.unwrap(),
+            Selection {
+                kind: "recent",
+                id: data.recent[0].id.clone()
+            }
+        );
+        assert_eq!(
+            frame(click(header, PointerButton::Secondary))
+                .0
+                .unwrap()
+                .kind,
+            "workspaceMenu"
+        );
+        assert_eq!(frame(click(header, PointerButton::Primary)), (None, false));
+        let rows = sections(&data, "", &HashSet::from(["Team".into()]));
+        assert_eq!(rows[1].1.len(), 3);
+        assert!(rows[2].1.is_empty() && rows[3].1.is_empty());
+        assert_eq!(sections(&data, "TEAM", &HashSet::new())[1].1.len(), 1);
+        assert_eq!(
+            sections(&data, "agent-platform", &HashSet::new())[2]
+                .1
+                .len(),
+            1
+        );
+    }
+    #[test]
+    fn right_click_requests_actions_without_opening_a_workspace() {
+        let ctx = egui::Context::default();
+        let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = vec2(0.0, 0.0);
-        ctx.set_style(style);
+        ctx.set_global_style(style);
         fonts(&ctx);
         let row = |id: &str| RepositoryRow {
             id: id.into(),
@@ -797,10 +1456,13 @@ mod tests {
             branch: "main".into(),
             active: false,
             changes: None,
+            tracking: None,
             branch_count: Some(2),
             last_opened: None,
+            pin_order: None,
         };
         let catalogue = Catalogue {
+            groups: vec![],
             open: vec![row("open")],
             recent: vec![row("recent")],
             assigned_pull_request_count: Some(10),
@@ -811,14 +1473,15 @@ mod tests {
         };
         let frame = |popover: &mut Popover, events, blocked| {
             let mut result = None;
-            let _ = ctx.run(
+            let _ = crate::test_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, 229.0))),
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    result = popover.ui(ctx, &catalogue, None, 0, blocked);
+                |root| {
+                    result = popover.ui(root, &catalogue, None, 0, blocked);
                 },
             );
             result
@@ -883,6 +1546,10 @@ mod tests {
             "refreshPullRequests"
         );
         assert!(popover.visible);
+        assert_eq!(
+            frame(&mut popover, footer_click(40.0), false).unwrap().kind,
+            "groups"
+        );
         popover.pull_refresh_started = Some(std::time::Instant::now());
         assert!(frame(&mut popover, footer_click(WIDTH - 27.0), false).is_none());
         assert_eq!(
@@ -923,13 +1590,16 @@ mod tests {
             id: "1".into(),
             name: "Agent Platform".into(),
             branch: "feature/tools".into(),
-            detail: "~/Code/agent-platform".into(),
+            detail: "/Code/agent-platform".into(),
             active: true,
             changes: Some(12),
+            tracking: None,
             branch_count: Some(12),
             last_opened: None,
+            pin_order: None,
         };
         assert!(matches(&row, "AGENT tools"));
+        assert!(matches(&row, "/Code"));
         assert!(matches(&row, "~/Code"));
         assert!(!matches(&row, "backend"));
     }

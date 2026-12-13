@@ -31,7 +31,7 @@ export async function withGitHubPullRef(
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_CONFIG_GLOBAL = process.platform === "win32" ? "NUL" : "/dev/null";
   env.GIT_TERMINAL_PROMPT = "0";
-  const opts = { windowsHide: true, timeout: 90_000, env };
+  const opts = { cwd: source, windowsHide: true, timeout: 90_000, env };
   try {
     // Share existing objects read-only so a small PR doesn't require a full download.
     await run(

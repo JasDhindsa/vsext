@@ -120,10 +120,13 @@ pub(crate) fn fetch_and_checkout(
             .args([
                 "-c",
                 "credential.interactive=false",
+                "-c",
+                "http.followRedirects=false",
                 "fetch",
                 "--no-tags",
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
+                "--no-auto-maintenance",
                 "--",
                 remote,
                 &refspec,
@@ -173,6 +176,21 @@ pub fn command(args: &[String]) -> Result<String, String> {
     }
     let (remote, repository) = origin(path)?;
     match (action.as_str(), rest) {
+        ("--github-target", []) => {
+            let read = |args: &[&str]| {
+                run(path, args)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .map(|v| v.trim().to_string())
+            };
+            let branch = read(&["symbolic-ref", "--quiet", "HEAD"])
+                .and_then(|s| s.strip_prefix("refs/heads/").map(str::to_owned));
+            let commit = read(&["rev-parse", "--verify", "HEAD"]);
+            Ok(
+                serde_json::json!({"repository":repository,"branch":branch,"commit":commit})
+                    .to_string(),
+            )
+        }
         ("--pr-origin", []) => Ok(repository),
         ("--pr-target", []) => {
             let directory = run(path, &["rev-parse", "--show-toplevel"])?;

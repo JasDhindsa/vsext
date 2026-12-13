@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -11,8 +11,8 @@ const executable = path.resolve(
 );
 const dir = await mkdtemp(path.join(os.tmpdir(), "workspace-switcher-smoke-"));
 let stderr = "";
-const launch = () => {
-  const child = spawn(executable, ["--runtime", dir], {
+const launch = (runtime = dir) => {
+  const child = spawn(executable, ["--runtime", runtime], {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
@@ -22,6 +22,7 @@ const launch = () => {
   return child;
 };
 let child = launch();
+let unregistered;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const waitFor = async (predicate, timeout = 10000) => {
   const deadline = Date.now() + timeout;
@@ -72,6 +73,15 @@ const connect = async (token, ready = true) => {
     await waitFor(() =>
       inbox.get(socket).some((message) => message.type === "ready"),
     );
+  if (ready) {
+    assert.match(endpoint.proof, /^[a-f0-9]{64}$/);
+    assert.ok(endpoint.proof !== endpoint.token);
+    assert.ok(
+      inbox
+        .get(socket)
+        .some((m) => m.type === "ready" && m.proof === endpoint.proof),
+    );
+  }
   return socket;
 };
 let requestId = 0;
@@ -104,6 +114,8 @@ try {
       name: "Smoke repository",
       detail: "/smoke/repo",
       branch: "main",
+      pullRequests: true,
+      pullRequestRoots: [uri],
       uri,
       focused: false,
       observedAt: 0,
@@ -119,21 +131,30 @@ try {
     (await list(observer)).recent.some((repo) => repo.id === uri),
   );
   const openUri = "file:///workspace-switcher-smoke-open";
-  observer.write(
-    JSON.stringify({
-      type: "register",
-      id: "open",
-      name: "Open workspace",
-      detail: "Open workspace",
-      branch: "main",
-      focused: false,
-      observedAt: 0,
-      pullRequests: true,
-      pullRequestHandoff: true,
-      pullRequestRoots: [openUri, openUri],
-    }) + "\n",
-  );
+  const register = (pullPanel, roots = [openUri, openUri]) =>
+    observer.write(
+      JSON.stringify({
+        type: "register",
+        id: "open",
+        repositoryActions: true,
+        pullPanel,
+        reviewRequests: pullPanel,
+        globalShortcut: pullPanel ? "" : "Ctrl+Alt+Shift+F10",
+        tracking: { ahead: 2, behind: 3 },
+        name: "Open workspace",
+        detail: "Open workspace",
+        branch: "main",
+        focused: false,
+        observedAt: 0,
+        pullRequests: true,
+        pullRequestHandoff: true,
+        pullRequestRoots: roots,
+      }) + "\n",
+    );
+  register(false);
   const combined = await list(observer);
+  assert.equal(combined.repositoryActions, 1);
+  assert.equal(combined.shortcut, "Ctrl+Alt+Shift+F10");
   assert.deepEqual(combined.pullRequests.roots, [openUri, uri]);
   assert.deepEqual(combined.pullRequests.openRoots, [openUri]);
   assert.equal(combined.pullRequests.provider, true);
@@ -181,6 +202,78 @@ try {
         (message) => message.action === "openRecent" && message.uri === uri,
       ),
   );
+  const showPulls = () =>
+    observer.write(
+      JSON.stringify({ type: "select", kind: "pullRequests", id: "" }) + "\n",
+    );
+  register(true);
+  await waitFor(() =>
+    inbox.get(observer).some((m) => m.action === "loadPullPanel"),
+  );
+  const load = inbox.get(observer).find((m) => m.action === "loadPullPanel");
+  assert.ok(
+    !inbox.get(observer).some((m) => m.action === "assignedPullRequests"),
+  );
+  const page = (id, done, rows) =>
+    JSON.stringify({ type: "pullpage", requestId: id, rows, done }) + "\n";
+  observer.write(page((load.requestId + 1) >>> 0, true, []));
+  const sample = {
+    repository: "team/example",
+    number: 14,
+    title: "Test the panel",
+    assigned: true,
+    reviewRequested: true,
+    author: "fixture",
+    updated: 100,
+    status: ["Approved"],
+  };
+  observer.write(page(load.requestId, false, [sample]));
+  assert.equal((await list(observer)).pullRequests.cachedCount, null);
+  observer.write(page(load.requestId, true, []));
+  const warm = await list(observer);
+  assert.equal(warm.shortcut, null);
+  assert.equal(warm.pullRequests.reviewsReady, true);
+  assert.equal(warm.pullRequests.reviewCount, 1);
+  assert.equal(warm.pullRequests.panel, null);
+  assert.equal(warm.pullRequests.cachedCount, 1);
+  assert.equal(warm.assignedPullRequestCount, 1);
+  showPulls();
+  const panel = await list(observer);
+  assert.equal(panel.pullRequests.panel.count, 1);
+  assert.equal(panel.pullRequests.panel.loading, false);
+  assert.equal(panel.assignedPullRequestCount, 1);
+  const loads = () =>
+    inbox.get(observer).filter((m) => m.action === "loadPullPanel");
+  showPulls();
+  assert.equal((await list(observer)).pullRequests.panel.loading, false);
+  assert.equal(loads().length, 1);
+  observer.write(
+    JSON.stringify({ type: "select", kind: "refreshPullRequests", id: "" }) +
+      "\n",
+  );
+  const during = await list(observer);
+  assert.equal(during.pullRequests.panel.loading, true);
+  assert.equal(during.pullRequests.panel.count, 1);
+  assert.equal(loads().length, 2);
+  const stale = loads().at(-1).requestId;
+  observer.write(JSON.stringify({ type: "pullsessionchanged" }) + "\n");
+  observer.write(page(stale, true, [sample]));
+  const cleared = await list(observer);
+  assert.equal(cleared.pullRequests.panel.count, 0);
+  assert.equal(cleared.pullRequests.cachedCount, null);
+  assert.equal(cleared.assignedPullRequestCount, null);
+  observer.write(page(loads().at(-1).requestId, true, [sample]));
+  assert.equal((await list(observer)).pullRequests.cachedCount, 1);
+  register(true, [openUri, "file:///workspace-switcher-another"]);
+  assert.equal((await list(observer)).pullRequests.cachedCount, null);
+  register(true);
+  await list(observer);
+  observer.write(page(loads().at(-1).requestId, true, []));
+  showPulls();
+  const empty = await list(observer);
+  assert.equal(empty.pullRequests.cachedCount, 0);
+  assert.equal(empty.pullRequests.panel.loading, false);
+  assert.equal(empty.assignedPullRequestCount, 0);
   const reviewMessage = (id, target) =>
     JSON.stringify({
       type: "pullreview",
@@ -272,6 +365,56 @@ try {
     [],
   );
   if (process.argv.includes("--idle")) {
+    if (process.platform === "win32") {
+      // A hidden window can leave the event loop polling without rendering
+      // any more frames. Check process CPU as well as frame count.
+      let hidden = await list(restored);
+      assert.equal(hidden.visible, false);
+      // Exercise the first paint and a subsequent wake from hidden logic.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        restored.write(JSON.stringify({ type: "show", search: true }) + "\n");
+        await waitFor(async () => {
+          const shown = await list(restored);
+          return shown.visible && shown.frame > hidden.frame;
+        });
+        restored.write(
+          JSON.stringify({ type: "select", kind: "recent", id: "" }) + "\n",
+        );
+        hidden = await list(restored);
+        assert.equal(hidden.visible, false);
+        await delay(500);
+      }
+      const cpuMs = Number(
+        execFileSync(
+          path.join(
+            process.env.SystemRoot,
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+          ),
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `$p=Get-Process -Id ${child.pid} -ErrorAction Stop; $before=$p.TotalProcessorTime; Start-Sleep -Seconds 4; $p.Refresh(); [int]($p.TotalProcessorTime-$before).TotalMilliseconds`,
+          ],
+          { windowsHide: true, encoding: "utf8", timeout: 15000 },
+        ).trim(),
+      );
+      const after = await list(restored);
+      assert.ok(
+        after.frame - hidden.frame < 40,
+        "The hidden panel is repainting continuously",
+      );
+      assert.ok(
+        cpuMs < 800,
+        `Idle companion consumed ${cpuMs} ms of CPU in four seconds`,
+      );
+      console.log(
+        `Hidden companion CPU time after dismissal: ${cpuMs} ms over four seconds.`,
+      );
+    }
     restored.write(
       JSON.stringify({
         type: "register",
@@ -284,10 +427,21 @@ try {
       }) + "\n",
     );
     await list(restored);
+    // A companion may start just as the editor exits, before registration.
+    const emptyDir = await mkdtemp(path.join(dir, "empty-"));
     const disconnected = performance.now();
     restored.end();
-    await waitFor(() => child.exitCode !== null, 55000);
-    const elapsed = Math.round(performance.now() - disconnected);
+    unregistered = launch(emptyDir);
+    let firstExit;
+    const recordExit = () => (firstExit ??= performance.now());
+    unregistered.once("exit", recordExit);
+    child.once("exit", recordExit);
+    await waitFor(
+      () => child.exitCode !== null && unregistered.exitCode !== null,
+      55000,
+    );
+    assert.equal(unregistered.exitCode, 0);
+    const elapsed = Math.round(firstExit - disconnected);
     assert.ok(
       elapsed >= 44000,
       `Expected a 45-second idle grace period, got ${elapsed} ms (exit ${child.exitCode}). ${stderr}`,
@@ -302,9 +456,11 @@ try {
   );
 } finally {
   for (const socket of sockets) socket.destroy();
-  if (child.exitCode === null) {
-    child.kill();
-    await new Promise((resolve) => child.once("exit", resolve));
+  for (const process of [child, unregistered]) {
+    if (process && process.exitCode === null && process.signalCode === null) {
+      process.kill();
+      await new Promise((resolve) => process.once("exit", resolve));
+    }
   }
   await rm(dir, { recursive: true, force: true });
 }

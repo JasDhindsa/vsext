@@ -4,23 +4,31 @@ import { access } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { CompanionClient, runtimeDirectory } from "./client";
 import { PullReview, workspaceLabel } from "./protocol";
-import { branchLabel, changedFileCount } from "./git-changes";
+import { branchLabel, changedFileCount, trackingCounts } from "./git-changes";
 import { BranchRepository, countLocalBranches } from "./git-branches";
 import {
   confirmPullReview,
-  countAssignedPullRequests,
+  loadPullPanel,
+  selectPanelPull,
+  reviewSession,
+  openRepositoryAction,
   pickAssignedPullRequest,
   revealReviewWindow,
 } from "./pull-requests";
 
-const PULL_REQUEST_REFRESH_MS = 3 * 60_000;
-
 interface GitRepository extends BranchRepository {
   rootUri: vscode.Uri;
   state: {
-    HEAD?: { name?: string; commit?: string };
+    HEAD?: {
+      name?: string;
+      commit?: string;
+      upstream?: unknown;
+      ahead?: number;
+      behind?: number;
+    };
     indexChanges?: readonly { uri: vscode.Uri }[];
     workingTreeChanges?: readonly { uri: vscode.Uri }[];
+    untrackedChanges?: readonly { uri: vscode.Uri }[];
     mergeChanges?: readonly { uri: vscode.Uri }[];
     onDidChange: vscode.Event<void>;
   };
@@ -65,7 +73,7 @@ export async function activate(
       ...(vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri),
     ]) {
       if (uri.scheme !== "file" || uri.authority) continue;
-      const root = uri.toString();
+      const root = uri.with({ query: "", fragment: "" }).toString();
       if (roots.has(root)) continue;
       const size = Buffer.byteLength(root);
       if (bytes + size > 12 * 1024 || roots.size >= 64) continue;
@@ -76,6 +84,9 @@ export async function activate(
   };
   const update = () => {
     const folders = vscode.workspace.workspaceFolders ?? [];
+    const shortcut = vscode.workspace
+      .getConfiguration("workspaceSwitcher")
+      .get("globalShortcut", "Alt+Space");
     const uri = vscode.workspace.workspaceFile ?? folders[0]?.uri;
     client?.update({
       id,
@@ -91,6 +102,17 @@ export async function activate(
         ),
       ].join(", "),
       branchCount,
+      tracking:
+        git?.repositories.length === 1
+          ? trackingCounts(git.repositories[0]?.state.HEAD)
+          : undefined,
+      repositoryActions: canBrowsePullRequests(),
+      pullPanel: canBrowsePullRequests(),
+      reviewRequests: canBrowsePullRequests(),
+      globalShortcut:
+        typeof shortcut === "string" && shortcut.length <= 64
+          ? shortcut.trim()
+          : "",
       pullRequests: canBrowsePullRequests(),
       pullRequestRoots: pullRoots(),
       pullRequestHandoff: true,
@@ -102,7 +124,7 @@ export async function activate(
       observedAt: Date.now(),
       uri:
         uri && ["file", "vscode-remote"].includes(uri.scheme)
-          ? uri.toString()
+          ? uri.with({ query: "", fragment: "" }).toString()
           : undefined,
     });
   };
@@ -114,21 +136,23 @@ export async function activate(
       void countLocalBranches(repositories).then(
         (count) => {
           if (current !== branchGeneration) return;
+          if (branchCount === count) return;
           branchCount = count;
           update();
         },
-        (error) => {
+        () => {
           if (current !== branchGeneration) return;
           branchCount = undefined;
-          output.info(`Git branch count unavailable: ${String(error)}`);
+          output.info("Git branch count unavailable.");
           update();
         },
       );
     }, 100);
   };
   const gitChanged = () => {
+    if (!client) return;
     update();
-    refreshBranchCount();
+    if (git) refreshBranchCount();
   };
   const executable =
     process.platform === "darwin"
@@ -141,34 +165,24 @@ export async function activate(
           "workspace-switcher",
         )
       : path.join(context.extensionPath, "native", "workspace-switcher.exe");
-  let pullCountGeneration = 0;
-  let pullCountDueAt = 0;
-  let lastPullRevision = -1;
-  const refreshPullCount = async (force = false) => {
+  let panelTimer: ReturnType<typeof setTimeout> | undefined;
+  const loadPanel = async (requestId: number) => {
     const connection = client;
-    if (!connection || !canBrowsePullRequests()) return;
+    if (!connection) return;
     try {
       const { pullRequests: scope } = await connection.list();
-      if (client !== connection || !scope?.provider) return;
-      if (
-        !force &&
-        scope.revision === lastPullRevision &&
-        Date.now() < pullCountDueAt
-      )
-        return;
-      lastPullRevision = scope.revision;
-      pullCountDueAt = Date.now() + PULL_REQUEST_REFRESH_MS;
-      const request = ++pullCountGeneration;
-      if (force) connection.publishPullCount(scope.revision, undefined);
-      const count = await countAssignedPullRequests(
-        executable,
-        scope.roots,
-      ).catch(() => undefined);
-      if (request === pullCountGeneration && client === connection) {
-        connection.publishPullCount(scope.revision, count);
-      }
-    } catch (error) {
-      output.debug(`Pull request scope unavailable: ${String(error)}`);
+      if (!scope?.provider || client !== connection) return;
+      const result = await loadPullPanel(executable, scope, (preview) => {
+        if (client === connection) connection.publishPanel(requestId, preview);
+      });
+      if (client === connection) connection.publishPanel(requestId, result);
+    } catch {
+      if (client === connection)
+        connection.publishPanel(requestId, {
+          rows: [],
+          retryable: true,
+          notice: "GitHub is unavailable. Refresh to try again.",
+        });
     }
   };
   let reviewing = false;
@@ -181,15 +195,7 @@ export async function activate(
       if (reveal) await revealReviewWindow();
       const { pullRequests: scope } = await connection.list();
       if (!scope) throw new Error("Restart Workspace Switcher and try again.");
-      const selected = await pickAssignedPullRequest(
-        executable,
-        scope,
-        (count) => {
-          if (client !== connection) return;
-          if (scope.provider) pullCountGeneration++;
-          connection.publishPullCount(scope.revision, count);
-        },
-      );
+      const selected = await pickAssignedPullRequest(executable, scope);
       if (selected && client === connection)
         connection.routePullReview(selected);
     } catch (error) {
@@ -224,13 +230,55 @@ export async function activate(
     }
   };
   let generation = 0;
+  const gitListeners: vscode.Disposable[] = [];
+  const stopGit = () => {
+    branchGeneration++;
+    clearTimeout(branchTimer);
+    for (const sub of gitListeners.splice(0)) sub.dispose();
+    for (const sub of gitSubscriptions.values()) sub.dispose();
+    gitSubscriptions.clear();
+    git = undefined;
+    branchCount = undefined;
+  };
+  const startGit = async (current: number) => {
+    if (!canBrowsePullRequests() || !client || git) return;
+    try {
+      const extension = vscode.extensions.getExtension<{
+        getAPI(version: 1): GitAPI;
+      }>("vscode.git");
+      if (!extension) return;
+      const api = (await extension.activate()).getAPI(1);
+      if (current !== generation || !client || git || !canBrowsePullRequests())
+        return;
+      git = api;
+      const watch = (repo: GitRepository) => {
+        if (!gitSubscriptions.has(repo))
+          gitSubscriptions.set(repo, repo.state.onDidChange(gitChanged));
+      };
+      git.repositories.forEach(watch);
+      gitListeners.push(
+        git.onDidOpenRepository((repo) => {
+          watch(repo);
+          gitChanged();
+        }),
+        git.onDidCloseRepository((repo) => {
+          gitSubscriptions.get(repo)?.dispose();
+          gitSubscriptions.delete(repo);
+          branchCount = undefined;
+          gitChanged();
+        }),
+      );
+      gitChanged();
+    } catch {
+      output.info("Git branch metadata unavailable.");
+    }
+  };
   const configure = async () => {
     const current = ++generation;
     client?.dispose();
     client = undefined;
-    lastPullRevision = -1;
-    pullCountDueAt = 0;
-    pullCountGeneration++;
+    clearTimeout(panelTimer);
+    stopGit();
     if (
       !vscode.workspace
         .getConfiguration("workspaceSwitcher")
@@ -252,9 +300,67 @@ export async function activate(
         (message) => output.info(message),
         (message) => {
           const action = message.action;
+          if (
+            message.uri &&
+            ["githubRepository", "githubBranch", "githubPull"].includes(action)
+          ) {
+            void openRepositoryAction(executable, action, message.uri).catch(
+              (error) => {
+                void vscode.window.showWarningMessage(
+                  error instanceof Error ? error.message : String(error),
+                );
+              },
+            );
+          }
+          if (
+            action === "loadPullPanel" &&
+            typeof message.requestId === "number"
+          ) {
+            // Coalesce registrations from windows reconnecting together at startup.
+            const request = message.requestId;
+            clearTimeout(panelTimer);
+            panelTimer = setTimeout(() => void loadPanel(request), 120);
+          }
+          if (action === "signInPulls" && canBrowsePullRequests()) {
+            void reviewSession().then(
+              () => client?.pullSessionChanged(),
+              () => undefined,
+            );
+          }
+          if (
+            (action === "reviewPanelPull" || action === "browsePanelPull") &&
+            message.pull &&
+            !reviewing
+          ) {
+            const connection = client;
+            const pull = message.pull;
+            if (connection) {
+              reviewing = true;
+              void connection
+                .list()
+                .then(async ({ pullRequests: scope }) => {
+                  if (client !== connection || !scope?.provider) return;
+                  const selected = await selectPanelPull(
+                    executable,
+                    scope,
+                    pull,
+                    action === "browsePanelPull",
+                  );
+                  if (selected && client === connection)
+                    connection.routePullReview(selected);
+                })
+                .catch((error) =>
+                  vscode.window.showWarningMessage(
+                    error instanceof Error ? error.message : String(error),
+                  ),
+                )
+                .finally(() => {
+                  reviewing = false;
+                });
+            }
+          }
           if (action === "refresh") gitChanged();
           if (action === "search") client?.showPopover();
-          if (action === "pullRequestScopeChanged") void refreshPullCount();
           if (action === "assignedPullRequests") void review(message.reveal);
           if (action === "confirmPullReview" && message.review)
             void checkoutReview(message.review, message.reveal);
@@ -274,9 +380,9 @@ export async function activate(
               .executeCommand("vscode.openFolder", uri, {
                 forceNewWindow: true,
               })
-              .then(undefined, (error) => {
+              .then(undefined, () => {
                 connection?.cancelPullReview(id);
-                output.error(String(error));
+                output.error("Could not open the PR workspace.");
                 void vscode.window.showErrorMessage(
                   "Could not open the pull request repository in VS Code.",
                 );
@@ -291,8 +397,8 @@ export async function activate(
                 .executeCommand("vscode.openFolder", uri, {
                   forceNewWindow: true,
                 })
-                .then(undefined, (error) => {
-                  output.error(String(error));
+                .then(undefined, () => {
+                  output.error("Could not open the recent workspace.");
                   void vscode.window.showErrorMessage(
                     "Could not reopen the repository. Check that its folder or remote connection is available.",
                   );
@@ -311,9 +417,10 @@ export async function activate(
         },
       );
       client.start();
-      gitChanged();
+      update();
+      void startGit(current);
     } catch (error) {
-      output.error(String(error));
+      output.error("Could not start the native integration.");
       void vscode.window.showErrorMessage(
         `Workspace Switcher could not start: ${String(error)}`,
       );
@@ -323,10 +430,6 @@ export async function activate(
     vscode.workspace
       .getConfiguration("workspaceSwitcher")
       .update("enabled", true, vscode.ConfigurationTarget.Global);
-  const pullCountTimer = setInterval(
-    () => void refreshPullCount(),
-    PULL_REQUEST_REFRESH_MS,
-  );
   context.subscriptions.push(
     vscode.commands.registerCommand("workspaceSwitcher.pullRequests", review),
     vscode.commands.registerCommand("workspaceSwitcher.search", () => {
@@ -361,56 +464,30 @@ export async function activate(
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("workspaceSwitcher.enabled"))
         void configure();
+      else if (event.affectsConfiguration("workspaceSwitcher.globalShortcut"))
+        update();
     }),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
       gitChanged();
     }),
-    vscode.workspace.onDidGrantWorkspaceTrust(update),
-    vscode.window.onDidChangeWindowState((state) => {
-      gitChanged();
-      if (state.focused) void refreshPullCount();
+    vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      update();
+      void startGit(generation);
     }),
+    vscode.window.onDidChangeWindowState(gitChanged),
     vscode.authentication.onDidChangeSessions((event) => {
-      if (event.provider.id === "github") void refreshPullCount(true);
+      if (event.provider.id === "github") client?.pullSessionChanged();
     }),
     {
       dispose: () => {
         generation++;
-        pullCountGeneration++;
-        clearInterval(pullCountTimer);
-        branchGeneration++;
-        if (branchTimer) clearTimeout(branchTimer);
+        clearTimeout(panelTimer);
+        stopGit();
         client?.dispose();
         client = undefined;
-        for (const sub of gitSubscriptions.values()) sub.dispose();
       },
     },
   );
-  // Git's API may be unavailable in a UI host for remote workspaces. Never run git against a remote URI locally.
-  const extension = vscode.extensions.getExtension<{
-    getAPI(version: 1): GitAPI;
-  }>("vscode.git");
-  if (extension) {
-    try {
-      git = (await extension.activate()).getAPI(1);
-      const watch = (repo: GitRepository) => {
-        gitSubscriptions.set(repo, repo.state.onDidChange(gitChanged));
-        gitChanged();
-      };
-      git.repositories.forEach(watch);
-      context.subscriptions.push(
-        git.onDidOpenRepository(watch),
-        git.onDidCloseRepository((repo) => {
-          gitSubscriptions.get(repo)?.dispose();
-          gitSubscriptions.delete(repo);
-          branchCount = undefined;
-          gitChanged();
-        }),
-      );
-    } catch (error) {
-      output.info(`Git branch metadata unavailable: ${String(error)}`);
-    }
-  }
   await configure();
   if (!context.globalState.get<boolean>("introduced")) {
     await context.globalState.update("introduced", true);

@@ -1,5 +1,5 @@
 export const VERSION = 1;
-export const COMPANION_VERSION = "0.3.22";
+export const COMPANION_VERSION = "0.3.34";
 export function companionNeedsUpgrade(version: unknown): boolean {
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version))
     return true;
@@ -22,6 +22,11 @@ export interface WorkspaceMetadata {
   observedAt: number;
   uri?: string;
   changes?: number;
+  tracking?: { ahead: number; behind: number };
+  repositoryActions?: boolean;
+  pullPanel?: boolean;
+  reviewRequests?: boolean;
+  globalShortcut?: string;
   branchCount?: number;
   pullRequests?: boolean;
   pullRequestRoots?: string[];
@@ -46,7 +51,28 @@ export interface Catalogue {
   recent: RepositoryRow[];
   pullRequests?: PullRequestScope;
 }
+export interface PullKey {
+  repository: string;
+  number: number;
+}
+export interface PullRow extends PullKey {
+  title: string;
+  author: string;
+  updated: number;
+  status: string[];
+  assigned?: boolean;
+  reviewRequested?: boolean;
+}
+export interface PanelResult {
+  rows: PullRow[];
+  notice?: string;
+  signIn?: boolean;
+  pendingChecks?: boolean;
+  retryable?: boolean;
+}
 export interface CompanionAction {
+  requestId?: number;
+  pull?: PullKey;
   action: string;
   uri?: string;
   message?: string;
@@ -139,6 +165,7 @@ export interface Endpoint {
   version: number;
   port: number;
   token: string;
+  proof?: string;
 }
 export function parseEndpoint(value: string): Endpoint {
   const e: unknown = JSON.parse(value);
@@ -149,6 +176,10 @@ export function parseEndpoint(value: string): Endpoint {
     !Number.isInteger(v.port) ||
     Number(v.port) < 1 ||
     Number(v.port) > 65535 ||
+    (v.proof !== undefined &&
+      (typeof v.proof !== "string" ||
+        !/^[a-f0-9]{64}$/.test(v.proof) ||
+        v.token === v.proof)) ||
     typeof v.token !== "string" ||
     !/^[a-f0-9]{64}$/.test(v.token)
   )

@@ -14,10 +14,117 @@ use windows::{
     },
 };
 
-pub struct NativePlatform;
+use crate::popover::{Outline, PANEL_RADIUS};
+use windows::Win32::{
+    Foundation::POINT,
+    Graphics::Gdi::{
+        CombineRgn, CreatePolygonRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN,
+        RGN_ERROR, RGN_OR, WINDING,
+    },
+};
+
+// A transparent GL surface can still have a rectangular system backdrop.
+// Clip both composition and hit-testing to the panel drawn by egui.
+struct Region(HRGN);
+impl Drop for Region {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.0.into());
+        }
+    }
+}
+impl Region {
+    fn panel(outline: Outline, scale: f32) -> Option<Self> {
+        let px = |v: f32| (v * scale).round() as i32;
+        let rect = outline.panel;
+        let diameter = px(2.0 * PANEL_RADIUS);
+        // CreateRoundRectRgn excludes its bottom and right endpoints.
+        let body = unsafe {
+            CreateRoundRectRgn(
+                px(rect.left()),
+                px(rect.top()),
+                px(rect.right()) + 1,
+                px(rect.bottom()) + 1,
+                diameter,
+                diameter,
+            )
+        };
+        if body.is_invalid() {
+            return None;
+        }
+        let region = Self(body);
+        if let Some(caret) = outline.caret {
+            let vertices = caret.map(|p| POINT {
+                x: px(p.x),
+                y: px(p.y),
+            });
+            let triangle = unsafe { CreatePolygonRgn(&vertices, WINDING) };
+            if triangle.is_invalid() {
+                return None;
+            }
+            let triangle = Self(triangle);
+            if unsafe { CombineRgn(Some(body), Some(body), Some(triangle.0), RGN_OR) } == RGN_ERROR
+            {
+                return None;
+            }
+        }
+        Some(region)
+    }
+}
+
+pub struct NativePlatform {
+    clip: Option<(Outline, f32)>,
+}
 impl NativePlatform {
+    pub fn clip_panel(&mut self, frame: &eframe::Frame, outline: Outline, scale: f32) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if self.clip == Some((outline, scale)) {
+            return;
+        }
+        let Ok(handle) = frame.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(window) = handle.as_raw() else {
+            return;
+        };
+        let Some(region) = Region::panel(outline, scale) else {
+            return;
+        };
+        let hwnd = HWND(window.hwnd.get() as *mut c_void);
+        // The system owns the region only on success. This frame already redraws it.
+        if unsafe { SetWindowRgn(hwnd, Some(region.0), false) } != 0 {
+            std::mem::forget(region);
+            self.clip = Some((outline, scale));
+        }
+    }
+    pub fn hide_system_border(cc: &eframe::CreationContext<'_>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        };
+
+        let Ok(handle) = cc.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(window) = handle.as_raw() else {
+            return;
+        };
+        // The popover draws its own edge inside transparent padding. Suppress
+        // the extra DWM outline on Windows 11. Older versions ignore this.
+        let color = DWMWA_COLOR_NONE;
+        // SAFETY: the borrowed window is live and DWM copies the DWORD synchronously.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                HWND(window.hwnd.get() as *mut c_void),
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&color).cast(),
+                std::mem::size_of_val(&color) as u32,
+            );
+        }
+    }
+
     pub fn new() -> Self {
-        Self
+        Self { clip: None }
     }
 }
 fn code_window(hwnd: HWND) -> Option<(u32, u64, String)> {

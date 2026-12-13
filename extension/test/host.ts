@@ -149,7 +149,7 @@ export async function run(): Promise<void> {
     }
     await vscode.commands.executeCommand("workbench.action.closeQuickOpen");
     console.log(
-      "EXTENSION_HOST_TEST_PASSED: real Git API branch counting, UI activation, commands, opt-in, bundled helper launch, authenticated IPC.",
+      "EXTENSION_HOST_TEST_PASSED: Git API branch counting, UI activation, commands, opt-in, bundled helper launch, authenticated IPC.",
     );
   } finally {
     await vscode.commands.executeCommand("workspaceSwitcher.disable");

@@ -15,6 +15,7 @@ pub struct BranchMenu {
     pub recent: bool,
     pub path: Option<PathBuf>,
     pub name: String,
+    pub creating: bool,
     pub filter: String,
     pub focus_filter: bool,
     pub snapshot: Option<Snapshot>,
@@ -25,8 +26,8 @@ pub struct BranchMenu {
 
 impl BranchMenu {
     pub fn ui(&mut self, ctx: &egui::Context) -> Option<String> {
-        let height = ctx.screen_rect().height();
-        let modal = egui::Modal::new(Id::new("repository-branches"))
+        let height = ctx.content_rect().height();
+        let modal = egui::Modal::new(Id::unique("repository-branches"))
             .backdrop_color(Color32::from_black_alpha(92))
             .frame(
                 egui::Frame::new()
@@ -57,7 +58,7 @@ impl BranchMenu {
                     }
                     return None;
                 };
-                if snapshot.branches.is_empty() {
+                if snapshot.branches.is_empty() && !self.creating {
                     ui.label(egui::RichText::new("No local branches").color(MUTED));
                     return None;
                 }
@@ -72,22 +73,31 @@ impl BranchMenu {
                 }
                 ui.add_space(4.0);
                 let (search, _) = ui.allocate_exact_size(vec2(WIDTH, 32.0), Sense::hover());
-                search_icon(ui.painter(), search.left_center() + vec2(10.0, -1.0));
+                if !self.creating {
+                    search_icon(ui.painter(), search.left_center() + vec2(10.0, -1.0));
+                }
                 let input = search.shrink2(vec2(0.0, 2.0));
-                let input = egui::Rect::from_min_max(input.min + vec2(25.0, 0.0), input.max);
+                let input = egui::Rect::from_min_max(
+                    input.min + vec2(if self.creating { 8.0 } else { 25.0 }, 0.0),
+                    input.max,
+                );
                 let filter = ui.put(
                     input,
                     egui::TextEdit::singleline(&mut self.filter)
                         .id_salt(self.request)
-                        .frame(false)
+                        .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
-                        .vertical_align(egui::Align::Center)
+                        .align(Align2::LEFT_CENTER)
                         .font(FontId::proportional(13.0))
                         .text_color(TEXT)
                         .hint_text(
-                            egui::RichText::new("Find a branch…")
-                                .color(MUTED)
-                                .size(13.0),
+                            egui::RichText::new(if self.creating {
+                                "New branch name…"
+                            } else {
+                                "Find a branch…"
+                            })
+                            .color(MUTED)
+                            .size(13.0),
                         ),
                 );
                 if self.focus_filter {
@@ -100,6 +110,22 @@ impl BranchMenu {
                     Stroke::new(0.75_f32, DIVIDER),
                 );
                 ui.add_space(5.0);
+                if self.creating {
+                    let enabled =
+                        !self.busy && snapshot.blocker.is_none() && !self.filter.trim().is_empty();
+                    let button = ui.add_enabled(
+                        enabled,
+                        egui::Button::new("Create and switch").min_size(vec2(WIDTH, 30.0)),
+                    );
+                    if enabled
+                        && (button.clicked()
+                            || (filter.lost_focus()
+                                && ctx.input(|i| i.key_pressed(egui::Key::Enter))))
+                    {
+                        return Some(self.filter.trim().to_owned());
+                    }
+                    return None;
+                }
                 let query = self.filter.trim().to_lowercase();
                 let mut branches: Vec<_> = snapshot
                     .branches
@@ -112,7 +138,13 @@ impl BranchMenu {
                     ui.label(egui::RichText::new("No matching branches").color(MUTED));
                     return None;
                 }
-                let max_height = (height - 144.0).clamp(30.0, 224.0);
+                let max_height = (height
+                    - if snapshot.blocker.is_some() || self.error.is_some() {
+                        205.0
+                    } else {
+                        144.0
+                    })
+                .clamp(30.0, 224.0);
                 let list_height = (branches.len() as f32 * ROW).min(max_height);
                 egui::ScrollArea::vertical()
                     .id_salt(("branch-list", self.request))
@@ -132,7 +164,7 @@ impl BranchMenu {
                             );
                             response.widget_info(|| {
                                 egui::WidgetInfo::selected(
-                                    egui::WidgetType::Button,
+                                    egui::Role::Button,
                                     available,
                                     current,
                                     branch,

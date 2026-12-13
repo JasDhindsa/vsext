@@ -10,13 +10,15 @@
     "lint": "npm run lint -w extension",
     "format": "prettier --write extension/src extension/test scripts docs README.md",
     "format:check": "prettier --check extension/src extension/test scripts docs README.md",
-    "native:build": "cargo build --release --manifest-path native/Cargo.toml",
-    "package": "node scripts/package.mjs"
+    "native:build": "node scripts/build-native.mjs",
+    "package": "node scripts/package.mjs",
+    "release:check": "node scripts/check-release.mjs"
   },
   "devDependencies": {
     "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^4.1.1",
-    "prettier": "^3.6.2"
+    "prettier": "^3.6.2",
+    "yauzl": "3.4.0"
   },
   "overrides": {
     "minimatch": "^11.0.10"

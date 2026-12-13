@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
@@ -8,8 +8,20 @@ import {
   assignedPullRequestsAcrossRepositories,
   githubLogin,
   pullRequestDetails,
+  pullInbox,
+  canReview,
+  pullStatusLabels,
+  PullStatus,
+  githubUrl,
+  branchPulls,
 } from "./github-pull-requests";
-import { PullRequestScope, PullReview } from "./protocol";
+import {
+  PullRequestScope,
+  PullReview,
+  PullKey,
+  PanelResult,
+  truncateUtf8,
+} from "./protocol";
 import { withGitHubPullRef } from "./github-fetch";
 
 const run = promisify(execFile);
@@ -34,6 +46,7 @@ function directoryKey(directory: string): string {
 async function companion(executable: string, args: string[]): Promise<string> {
   try {
     const { stdout } = await run(executable, args, {
+      cwd: path.dirname(executable),
       windowsHide: true,
       timeout: args[0] === "--checkout-pr" ? 120_000 : 20_000,
       maxBuffer: 64 * 1024,
@@ -51,117 +64,54 @@ function localPath(uri: vscode.Uri): string | undefined {
   return path.isAbsolute(uri.fsPath) ? uri.fsPath : undefined;
 }
 
-// Older history stored a saved workspace file instead of its repository roots.
-async function workspacePaths(uri: string): Promise<string[]> {
-  const file = localPath(vscode.Uri.parse(uri, true));
-  if (!file) return [];
-  const info = await stat(file);
-  if (info.isDirectory()) return [file];
-  if (
-    !info.isFile() ||
-    !file.endsWith(".code-workspace") ||
-    info.size > 1024 * 1024
-  )
-    return [];
-  const input = await readFile(file, "utf8");
-  // Keep quoted text intact while removing JSONC comments and trailing commas.
-  const json = input
-    .replace(/^\uFEFF/, "")
-    .replace(
-      /"(?:[^"\\]|\\[\s\S])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
-      (token) => (token.startsWith('"') ? token : " "),
-    )
-    .replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/g, (token) =>
-      token.startsWith('"') ? token : "",
-    );
-  const { folders } = JSON.parse(json) as { folders?: unknown };
-  if (!Array.isArray(folders)) return [];
-  return folders.slice(0, 64).flatMap((folder) => {
-    const candidate =
-      typeof folder?.path === "string"
-        ? vscode.Uri.file(path.resolve(path.dirname(file), folder.path))
-        : typeof folder?.uri === "string"
-          ? vscode.Uri.parse(folder.uri, true)
-          : undefined;
-    const directory = candidate && localPath(candidate);
-    return directory ? [directory] : [];
-  });
-}
-
 async function findTargets(executable: string, roots: readonly string[]) {
   const origins = new Map<string, Map<string, LocalClone>>();
-  for (let index = 0; index < roots.length; index += 8) {
-    const candidates = await Promise.all(
-      roots.slice(index, index + 8).map(async (uri) => ({
-        uri,
-        paths: await workspacePaths(uri).catch(() => []),
-      })),
+  // Only directories registered by a trusted window are candidates. Never
+  // expand a saved workspace file again after the window has closed.
+  const sources = new Map<string, Set<string>>();
+  for (const uri of roots) {
+    const directory = localPath(vscode.Uri.parse(uri, true));
+    if (!directory) continue;
+    const aliases = sources.get(directory) ?? new Set<string>();
+    aliases.add(uri);
+    sources.set(directory, aliases);
+  }
+  const directories = [...sources];
+  const concurrency = 3;
+  for (let index = 0; index < directories.length; index += concurrency) {
+    await Promise.all(
+      directories
+        .slice(index, index + concurrency)
+        .map(async ([directory, aliases]) => {
+          const target: PullTarget | undefined = await companion(executable, [
+            "--pr-target",
+            directory,
+          ])
+            .then((value) => JSON.parse(value) as PullTarget)
+            .catch(() => undefined);
+          if (!target) return;
+          const repository = target.repository.toLowerCase();
+          const clones =
+            origins.get(repository) ?? new Map<string, LocalClone>();
+          const key = directoryKey(target.directory);
+          const clone = clones.get(key) ?? {
+            directory: path.normalize(target.directory),
+            roots: new Set<string>(),
+          };
+          for (const alias of aliases) clone.roots.add(alias);
+          clones.set(key, clone);
+          origins.set(repository, clones);
+        }),
     );
-    const sources = new Map<string, Set<string>>();
-    for (const { uri, paths } of candidates) {
-      for (const directory of paths) {
-        const aliases = sources.get(directory) ?? new Set<string>();
-        aliases.add(uri);
-        sources.set(directory, aliases);
-      }
-    }
-    const directories = [...sources];
-    for (let start = 0; start < directories.length; start += 8) {
-      await Promise.all(
-        directories
-          .slice(start, start + 8)
-          .map(async ([directory, aliases]) => {
-            const target: PullTarget | undefined = await companion(executable, [
-              "--pr-target",
-              directory,
-            ])
-              .then((value) => JSON.parse(value) as PullTarget)
-              .catch(() => undefined);
-            if (!target) return;
-            const repository = target.repository.toLowerCase();
-            const clones =
-              origins.get(repository) ?? new Map<string, LocalClone>();
-            const key = directoryKey(target.directory);
-            const clone = clones.get(key) ?? {
-              directory: path.normalize(target.directory),
-              roots: new Set<string>(),
-            };
-            for (const alias of aliases) clone.roots.add(alias);
-            clones.set(key, clone);
-            origins.set(repository, clones);
-          }),
-      );
-    }
   }
   return origins;
-}
-
-export async function countAssignedPullRequests(
-  executable: string,
-  roots: readonly string[],
-): Promise<number | undefined> {
-  if (!vscode.workspace.isTrusted || vscode.env.remoteName) return undefined;
-  if (roots.length === 0) return undefined;
-  const session = await vscode.authentication.getSession("github", ["repo"], {
-    silent: true,
-  });
-  if (!session) return undefined;
-  const repositories = await findTargets(executable, roots);
-  if (repositories.size === 0) return undefined;
-  const login = await githubLogin(session.accessToken);
-  const { pulls, unavailable } = await assignedPullRequestsAcrossRepositories(
-    [...repositories.keys()],
-    session.accessToken,
-    login,
-  );
-  return unavailable.length ? undefined : pulls.length;
 }
 
 function cleanText(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f]/g, " ");
 }
 
-async function reviewSession() {
+export async function reviewSession() {
   return (
     (await vscode.authentication.getSession("github", ["repo"], {
       silent: true,
@@ -169,7 +119,7 @@ async function reviewSession() {
     (await vscode.authentication.getSession("github", ["repo"], {
       createIfNone: {
         detail:
-          "Read pull requests assigned to you in your GitHub repositories.",
+          "Read assigned PRs and review requests, and fetch PRs for local checkout. GitHub’s repo permission also grants write access. This extension does not push changes.",
       },
     }))
   );
@@ -188,10 +138,86 @@ export async function revealReviewWindow() {
   }
 }
 
+type AssignedPull = Awaited<
+  ReturnType<typeof assignedPullRequestsAcrossRepositories>
+>["pulls"][number];
+interface PullItem extends vscode.QuickPickItem {
+  pull: AssignedPull;
+}
+
+// Keep the list interactive while GitHub computes mergeability and checks.
+async function choosePull(
+  pulls: AssignedPull[],
+  token: string,
+): Promise<AssignedPull | undefined> {
+  const picker = vscode.window.createQuickPick<PullItem>();
+  picker.title = "Assigned pull requests";
+  picker.placeholder = "Search by pull request, repository, or author";
+  picker.matchOnDescription = true;
+  picker.matchOnDetail = true;
+  const rows = (statuses: Map<string, PullStatus>): PullItem[] =>
+    pulls.map((pull) => {
+      const { icons, tooltip } = statuses.get(
+        pull.repository + "#" + pull.number,
+      ) ?? { icons: "", tooltip: "" };
+      return {
+        label: "#" + pull.number + "  " + cleanText(pull.title),
+        description: pull.repository,
+        detail: [
+          icons,
+          pull.user ? "@" + pull.user.login : "",
+          pull.updated_at
+            ? "Updated " + new Date(pull.updated_at).toLocaleDateString()
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        buttons: [
+          {
+            iconPath: new vscode.ThemeIcon("github"),
+            tooltip: [tooltip, "Open on GitHub"].filter(Boolean).join(" — "),
+          },
+        ],
+        pull,
+      };
+    });
+  picker.items = rows(new Map());
+  picker.busy = true;
+  let closed = false;
+  try {
+    return await new Promise<AssignedPull | undefined>((resolve) => {
+      picker.onDidAccept(() =>
+        resolve((picker.selectedItems[0] ?? picker.activeItems[0])?.pull),
+      );
+      picker.onDidHide(() => resolve(undefined));
+      picker.onDidTriggerItemButton(({ item }) => {
+        const { repository, number } = item.pull;
+        void openUrl(githubUrl(repository, undefined, number)).catch((error) =>
+          vscode.window.showWarningMessage(String(error)),
+        );
+      });
+      picker.show();
+      void pullStatusLabels(pulls, token).then((statuses) => {
+        if (closed) return;
+        picker.busy = false;
+        if (!statuses.size) return;
+        const focused = picker.activeItems[0]?.pull;
+        const items = rows(statuses);
+        picker.keepScrollPosition = true;
+        picker.items = items;
+        const active = items.find((row) => row.pull === focused);
+        if (active) picker.activeItems = [active];
+      });
+    });
+  } finally {
+    closed = true;
+    picker.dispose();
+  }
+}
+
 export async function pickAssignedPullRequest(
   executable: string,
   scope: PullRequestScope,
-  onListed: (count: number | undefined) => void,
 ): Promise<PullReview | undefined> {
   if (!vscode.workspace.isTrusted || vscode.env.remoteName) {
     throw new Error(
@@ -200,7 +226,6 @@ export async function pickAssignedPullRequest(
   }
   const repositories = await findTargets(executable, scope.roots);
   if (repositories.size === 0) {
-    onListed(undefined);
     throw new Error("Open a workspace with a local GitHub repository first.");
   }
   const session = await reviewSession();
@@ -217,7 +242,6 @@ export async function pickAssignedPullRequest(
         login,
       ),
   );
-  onListed(unavailable.length ? undefined : pulls.length);
   if (unavailable.length) {
     const message = `Could not load pull requests for ${unavailable.sort().join(", ")}. Check your GitHub access and try again.`;
     if (pulls.length === 0) throw new Error(message);
@@ -229,24 +253,91 @@ export async function pickAssignedPullRequest(
     );
     return undefined;
   }
-  const selected = await vscode.window.showQuickPick(
-    pulls.map((pull) => ({
-      label: `#${pull.number}  ${cleanText(pull.title)}`,
-      description: pull.repository,
-      detail: pull.updated_at
-        ? `${pull.user ? `@${pull.user.login} · ` : ""}Updated ${new Date(pull.updated_at).toLocaleDateString()}`
-        : undefined,
-      number: pull.number,
-      repository: pull.repository,
-    })),
-    {
-      title: "Assigned pull requests",
-      placeHolder: "Search by pull request, repository, or author",
-      matchOnDescription: true,
-      matchOnDetail: true,
-    },
-  );
+  const selected = await choosePull(pulls, session.accessToken);
   if (!selected) return undefined;
+  return resolveReview(repositories, scope, selected);
+}
+
+export async function loadPullPanel(
+  executable: string,
+  scope: PullRequestScope,
+  onPreview?: (preview: PanelResult) => void,
+): Promise<PanelResult> {
+  if (!vscode.workspace.isTrusted || vscode.env.remoteName)
+    return { rows: [], notice: "Open a trusted local workspace." };
+  const session = await vscode.authentication.getSession("github", ["repo"], {
+    silent: true,
+  });
+  if (!session)
+    return {
+      rows: [],
+      signIn: true,
+      notice: "Sign in to GitHub to see pull requests.",
+    };
+  const targets = await findTargets(executable, scope.roots);
+  if (!targets.size)
+    return { rows: [], notice: "No GitHub repositories in Open or Recent." };
+  const token = session.accessToken;
+  const { pulls, unavailable, reviewsIncomplete } = await pullInbox(
+    [...targets.keys()],
+    token,
+    await githubLogin(token),
+  );
+  const result: PanelResult = {
+    rows: pulls.map((p) => ({
+      assigned: p.assigned,
+      reviewRequested: p.reviewRequested,
+      repository: p.repository,
+      number: p.number,
+      title: truncateUtf8(cleanText(p.title), 1024),
+      author: truncateUtf8(p.user?.login ?? "", 100),
+      updated: Math.max(0, Date.parse(p.updated_at) || 0),
+      status: [],
+    })),
+    notice: unavailable.length
+      ? "Some repositories could not be reached."
+      : reviewsIncomplete
+        ? "Review requests may be incomplete."
+        : undefined,
+    retryable: !pulls.length && unavailable.length === targets.size,
+  };
+  if (!pulls.length) return result;
+  onPreview?.({ ...result, pendingChecks: true });
+  const statuses = await pullStatusLabels(pulls, token);
+  return {
+    ...result,
+    rows: result.rows.map((row) => ({
+      ...row,
+      status: statuses.get(row.repository + "#" + row.number)?.labels ?? [],
+    })),
+  };
+}
+
+export async function selectPanelPull(
+  executable: string,
+  scope: PullRequestScope,
+  pull: PullKey,
+  browser: boolean,
+) {
+  if (!vscode.workspace.isTrusted || vscode.env.remoteName)
+    throw new Error("Open a trusted local workspace.");
+  const url = githubUrl(pull.repository, undefined, pull.number);
+  if (browser) {
+    await openUrl(url);
+    return;
+  }
+  const targets = await findTargets(executable, scope.roots);
+  if (!targets.has(pull.repository))
+    throw new Error(
+      "The repository is no longer available. Refresh your pull requests.",
+    );
+  return resolveReview(targets, scope, pull);
+}
+async function resolveReview(
+  repositories: Awaited<ReturnType<typeof findTargets>>,
+  scope: PullRequestScope,
+  selected: PullKey,
+): Promise<PullReview | undefined> {
   const clones = [...(repositories.get(selected.repository)?.values() ?? [])];
   const openRoots = new Set(scope.openRoots);
   const open = clones.filter((clone) =>
@@ -324,14 +415,9 @@ export async function confirmPullReview(
         session.accessToken,
       ),
   );
-  if (
-    details.state !== "open" ||
-    !details.assignees.some(
-      (person) => person.login.toLowerCase() === login.toLowerCase(),
-    )
-  ) {
+  if (!canReview(details, login)) {
     throw new Error(
-      "That pull request is no longer open and assigned to you. Reopen the list.",
+      "This PR must still be open and assigned to you or awaiting your review. Refresh the list.",
     );
   }
   const info = JSON.parse(
@@ -345,6 +431,7 @@ export async function confirmPullReview(
         description: target,
         detail: `${cleanText(details.head.ref)} → ${cleanText(details.base.ref)} · ${summary}`,
       },
+      { label: "Open on GitHub", browser: true },
     ],
     {
       title: `${selected.repository} #${selected.number} · ${cleanText(details.title)}`,
@@ -353,7 +440,25 @@ export async function confirmPullReview(
     },
   );
   if (!confirm) return false;
+  if ("browser" in confirm) {
+    await openUrl(githubUrl(selected.repository, undefined, selected.number));
+    return false;
+  }
   await verifyWorkspace();
+  const active = await vscode.authentication.getSession("github", ["repo"], {
+    silent: true,
+  });
+  if (!active || active.accessToken !== session.accessToken)
+    throw new Error("The GitHub session changed. Open the PR again.");
+  const current = await pullRequestDetails(
+    selected.repository,
+    selected.number,
+    active.accessToken,
+  );
+  if (!canReview(current, login) || current.head.sha !== details.head.sha)
+    throw new Error(
+      "The PR or review request changed. Refresh the list before checkout.",
+    );
   const branch = await vscode.window.withProgress(
     {
       location: vscode.ProgressLocation.Notification,
@@ -392,4 +497,66 @@ export async function confirmPullReview(
     `Checked out ${selected.repository} #${selected.number} on ${branch}.`,
   );
   return true;
+}
+
+async function openUrl(url: string) {
+  if (!(await vscode.env.openExternal(vscode.Uri.parse(url, true))))
+    throw new Error("Could not open GitHub in the default browser.");
+}
+
+export async function openRepositoryAction(
+  executable: string,
+  action: string,
+  uri: string,
+) {
+  if (!vscode.workspace.isTrusted || vscode.env.remoteName)
+    throw new Error("Use a trusted local VS Code window.");
+  const directory = localPath(vscode.Uri.parse(uri, true));
+  if (!directory || !(await stat(directory)).isDirectory())
+    throw new Error("This repository folder is unavailable.");
+  const { repository, branch, commit } = JSON.parse(
+    await companion(executable, ["--github-target", directory]),
+  ) as { repository: string; branch: string | null; commit: string | null };
+  if (action === "githubRepository") return openUrl(githubUrl(repository));
+  if (!branch) throw new Error("This checkout has no current branch.");
+  if (action !== "githubPull" && action !== "githubBranch") return;
+  // Reviews fetched from forks use the switcher's local pr/N[-sha] convention.
+  const review = /^pr\/(\d+)(?:-[a-f0-9]{12})?$/.exec(branch);
+  if (action === "githubBranch" && !review)
+    return openUrl(githubUrl(repository, branch));
+  const session = await reviewSession();
+  if (review && commit) {
+    const number = Number(review[1]);
+    if (Number.isSafeInteger(number) && number > 0) {
+      const details = await pullRequestDetails(
+        repository,
+        number,
+        session.accessToken,
+      ).catch(() => undefined);
+      if (details?.head.sha === commit) {
+        if (action === "githubBranch" && details.head.repo)
+          return openUrl(
+            githubUrl(details.head.repo.full_name, details.head.ref),
+          );
+        return openUrl(githubUrl(repository, undefined, number));
+      }
+    }
+  }
+  if (action === "githubBranch") return openUrl(githubUrl(repository, branch));
+  const pulls = await branchPulls(repository, branch, session.accessToken);
+  if (!pulls.length)
+    throw new Error("No open pull request found for this branch on GitHub.");
+  const selected =
+    pulls.length === 1
+      ? pulls[0]
+      : await vscode.window.showQuickPick(
+          pulls.map((p) => ({
+            number: p.number,
+            label: `#${p.number}  ${cleanText(p.title)}`,
+            description: cleanText(p.base.ref),
+          })),
+          { title: "Open pull request on GitHub" },
+        );
+  if (selected)
+    await openUrl(githubUrl(repository, undefined, selected.number));
 }

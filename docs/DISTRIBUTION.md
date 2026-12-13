@@ -10,11 +10,13 @@ On a platform with the correct SDK:
 npm ci --ignore-scripts
 npm run build
 rustup target add <rust-triple>
-cargo build --release --locked --target <rust-triple>
+npm run native:build -- <vsce-target>
 node scripts/stage-native.mjs <vsce-target>
 # Sign here when preparing a release.
 npm run package -- <vsce-target> --staged
 ```
+
+Use the native build script for release builds. It remaps local profile, workspace and Rust toolchain paths that may otherwise survive symbol stripping. Staging checks for profile paths and rejects affected binaries, including pre-signed binaries. Run `node --test scripts/stage-native.test.mjs` to check this guard.
 
 The package script checks the PE/Mach-O CPU type to prevent shipping a wrong-architecture helper. It includes the native executable/app, compiled TypeScript, license and README. `--staged` preserves signatures and stapled tickets. Inspect archives before distribution and verify the helper's executable mode on macOS after VSIX extraction. Root lockfiles make dependency resolution repeatable. Replace the provisional `publisher` with your registered identity and add the real repository URL before Marketplace publication; no repository or publisher ownership has been invented here.
 
@@ -51,9 +53,21 @@ npm run package -- win32-x64 --staged
 
 Sign each architecture. SmartScreen reputation is independent of merely having a signature. Do not promise that a newly signed build will never prompt, disable Defender, or require elevation. Perform standard-user testing of local, remote, minimized and duplicate windows.
 
-## Marketplace
+## Coordinated Windows and macOS release
 
-Follow the official [publishing guide](https://code.visualstudio.com/api/working-with-extensions/publishing-extension), including platform-specific VSIX targets and current authentication requirements. Register your publisher, set its identity in `extension/package.json`, add your actual repository and support URLs, review the generated README/LICENSE, and inspect every VSIX. Keep credentials in protected CI environments. Use the current supported Marketplace authentication method and publish each signed platform package with `vsce publish --packagePath <vsix>`. Keep unsigned PR builds separate from release artifacts. A tag/release should require all tests, code-sign/notary verification and the interactive acceptance matrix; credentials are intentionally not preconfigured in this repository.
+Use one Marketplace listing and the same version for all four [platform-specific packages](https://code.visualstudio.com/api/working-with-extensions/publishing-extension#platform-specific-extensions). VS Code selects the package for the user's OS and CPU.
+
+1. Register the publisher, confirm the ID in `extension/package.json`, add the actual repository and support URLs, and review the README and license. Keep the native and extension versions synchronized. Increment the Mac bundle build number for each release.
+2. Run **Build and validate** on the release commit. The final job waits for all four builds, checks the archives together and produces `unsigned-switcher-<version>-windows-macos` for testing. The Mac jobs extract the app, check its permissions, plist and icon, and run the companion smoke test on Apple Silicon. CI has no publishing credentials.
+3. Build from that same commit on the respective signing hosts. Follow both signing sections above and package each signed payload with `--staged`. Collect only these four signed VSIX files in a clean `dist/` on the release machine. Verify signatures on the extracted payloads and complete the acceptance matrix below.
+4. From the repository root, run `npm ci --ignore-scripts`, `npm run build`, then `npm run release:check`. The check compares platform, CPU, publisher, version, extension code and icons against the checkout. It does not verify signing or notarization.
+5. Once all checks pass and the release is approved, authenticate using the [Marketplace publishing guide](https://code.visualstudio.com/api/working-with-extensions/publishing-extension). Submit all four signed packages in one invocation.
+
+```sh
+npx --no-install vsce publish --packagePath dist/workspace-switcher-win32-x64.vsix dist/workspace-switcher-darwin-arm64.vsix dist/workspace-switcher-darwin-x64.vsix dist/workspace-switcher-win32-arm64.vsix
+```
+
+[VSCE uploads packages sequentially](https://github.com/microsoft/vscode-vsce/blob/main/src/publish.ts). If submission is interrupted, check which targets reached the Marketplace and retry only the missing packages. Announce the release after confirming that all four targets are available under the same version.
 
 ## Acceptance matrix before a release
 

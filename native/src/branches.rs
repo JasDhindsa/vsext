@@ -126,6 +126,39 @@ pub fn checkout(path: &Path, branch: &str) -> Result<(), CheckoutError> {
     Ok(())
 }
 
+pub fn create(path: &Path, branch: &str) -> Result<(), CheckoutError> {
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.contains("@{")
+        || branch.chars().any(char::is_control)
+        || run(path, &["check-ref-format", "--branch", branch]).is_err()
+    {
+        return Err(CheckoutError::Git("Enter a valid Git branch name.".into()));
+    }
+    if local_branches(path)?.iter().any(|name| name == branch) {
+        return Err(CheckoutError::Git(
+            "That local branch already exists.".into(),
+        ));
+    }
+    if let Some(blocker) = checkout_blocker(path)? {
+        return Err(CheckoutError::Dirty(blocker));
+    }
+    run(
+        path,
+        &[
+            "switch",
+            "--no-guess",
+            "--no-overwrite-ignore",
+            "--no-recurse-submodules",
+            "--no-track",
+            "-c",
+            branch,
+            "--",
+            "HEAD",
+        ],
+    )?;
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +202,48 @@ mod tests {
             assert!(path.starts_with(&root) && path != root);
             std::fs::remove_dir_all(path).unwrap();
         }
+    }
+    #[test]
+    fn switcher_commands_ignore_repository_hooks_and_monitors() {
+        let f = Fixture::new();
+        f.git(&["config", "core.hooksPath", "local-hooks"]);
+        f.git(&["config", "core.fsmonitor", "local-monitor"]);
+        for (setting, expected) in [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")] {
+            let bytes = run(&f.0, &["config", "--get", setting]).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes).trim(), expected);
+        }
+        assert!(checkout_blocker(&f.0).unwrap().is_none());
+    }
+    #[test]
+    fn creation_respects_clean_tree_rejects_existing_and_never_overwrites() {
+        let f = Fixture::new();
+        for name in [
+            "",
+            "feature/test",
+            "--force",
+            "@{-1}",
+            "bad name",
+            "foo..bar",
+        ] {
+            assert!(create(&f.0, name).is_err());
+        }
+        std::fs::write(f.0.join("extra"), "keep").unwrap();
+        assert!(matches!(
+            create(&f.0, "feature/new"),
+            Err(CheckoutError::Dirty(_))
+        ));
+        assert_eq!(snapshot(&f.0).unwrap().current.as_deref(), Some("main"));
+        f.git(&["add", "extra"]);
+        f.commit();
+        create(&f.0, "feature/new").unwrap();
+        assert_eq!(
+            snapshot(&f.0).unwrap().current.as_deref(),
+            Some("feature/new")
+        );
+        assert_eq!(
+            run(&f.0, &["rev-parse", "HEAD"]).unwrap(),
+            run(&f.0, &["rev-parse", "main"]).unwrap()
+        );
     }
     #[test]
     fn clean_checkout_selects_only_existing_local_branches() {

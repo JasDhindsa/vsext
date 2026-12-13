@@ -1,8 +1,9 @@
 {
   "name": "native-workspace-switcher",
   "displayName": "Native Workspace Switcher",
+  "icon": "icon.png",
   "description": "Switch existing VS Code windows from the native menu bar or system tray.",
-  "version": "0.3.22",
+  "version": "0.3.34",
   "publisher": "workspace-switcher",
   "license": "MIT",
   "engines": {"vscode": "^1.95.0"},
@@ -25,6 +26,7 @@
     "configuration": {
       "title": "Workspace Switcher",
       "properties": {
+        "workspaceSwitcher.globalShortcut": {"type": "string", "default": "Alt+Space", "scope": "application", "maxLength": 64, "description": "Open the switcher from any app. Use a modifier and a key, e.g. Alt+Space (Option+Space on Mac) or Ctrl+Alt+K. Leave blank to disable."},
         "workspaceSwitcher.enabled": {"type": "boolean", "default": false, "scope": "application", "description": "Enable the bundled native menu bar or system tray companion."}
       }
     }

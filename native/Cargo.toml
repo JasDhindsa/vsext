@@ -1,25 +1,26 @@
 [package]
 name = "workspace-switcher"
-version = "0.3.22"
+version = "0.3.34"
 edition = "2021"
 license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 fs2 = "0.4"
 rand = "0.8"
 tray-icon = "0.21"
-eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
-raw-window-handle = "0.6"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11"] }
 url = "2.5"
+global-hotkey = "0.7"
 
 [target.'cfg(target_os = "macos")'.dependencies.winit]
 version = "0.30"
 default-features = false
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop"] }
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_RemoteDesktop"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"

@@ -1,6 +1,7 @@
 import { readFile, mkdir, copyFile, writeFile, cp } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
+import { checkPackage } from "./check-release.mjs";
 import {
   root,
   stage,
@@ -47,4 +48,5 @@ const result = spawnSync(
   { cwd: path.join(root, "extension"), stdio: "inherit" },
 );
 if (result.error) throw result.error;
+if (result.status === 0) await checkPackage(target);
 process.exitCode = result.status ?? 1;

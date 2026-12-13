@@ -10,6 +10,7 @@ import { COMPANION_VERSION } from "../src/protocol";
 test("upgrades a legacy companion, requests repositories and reconnects over real sockets", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "switcher-test-"));
   const token = "b".repeat(64);
+  const proof = "c".repeat(64);
   const sockets = new Set<net.Socket>();
   const messages: Record<string, unknown>[] = [];
   let logins = 0;
@@ -31,15 +32,24 @@ test("upgrades a legacy companion, requests repositories and reconnects over rea
           assert.equal(message.token, token);
           socket.write(
             ++logins === 1
-              ? '{"type":"ready"}\n'
+              ? JSON.stringify({ type: "ready", proof }) + "\n"
               : JSON.stringify({
                   type: "ready",
-                  features: ["repositories", "popover"],
+                  proof: logins === 2 ? token : proof,
+                  features: logins === 2 ? [] : ["repositories", "popover"],
                   version: COMPANION_VERSION,
                 }) + "\n",
           );
         }
-        if (message.type === "restart") socket.end();
+        if (message.type === "register")
+          assert.ok(
+            logins >= 3,
+            "No metadata before the server proves its identity",
+          );
+        if (message.type === "restart") {
+          assert.equal(logins, 1, "Restart requires a verified companion");
+          socket.end();
+        }
         if (message.type === "list")
           socket.write(
             JSON.stringify({
@@ -64,7 +74,7 @@ test("upgrades a legacy companion, requests repositories and reconnects over rea
   const port = (server.address() as net.AddressInfo).port;
   await fs.writeFile(
     path.join(dir, "endpoint.json"),
-    JSON.stringify({ version: 1, port, token }),
+    JSON.stringify({ version: 1, port, token, proof }),
   );
   const client = new CompanionClient(
     dir,
@@ -91,8 +101,9 @@ test("upgrades a legacy companion, requests repositories and reconnects over rea
     client.start();
     await until(() => messages.some((m) => m.type === "register"));
     assert.ok(
-      messages.findIndex((m) => m.type === "restart") <
-        messages.findIndex((m) => m.type === "register"),
+      messages.some((m) => m.type === "restart") &&
+        messages.findIndex((m) => m.type === "restart") <
+          messages.findIndex((m) => m.type === "register"),
       "New registration fields must not be sent to the old server",
     );
     assert.equal(
@@ -111,12 +122,38 @@ test("upgrades a legacy companion, requests repositories and reconnects over rea
     await until(() => messages.some((m) => m.branch === "feature"));
     const catalogue = await client.list();
     assert.equal(catalogue.recent[0]?.name, "repo");
+    client.pullSessionChanged();
+    client.publishPanel(73, {
+      pendingChecks: true,
+      rows: Array.from({ length: 19 }, (_, i) => ({
+        number: i + 1,
+        repository: "test/repo",
+        title: '"'.repeat(1024),
+        author: "me",
+        updated: 1,
+        status: ["Approved"],
+      })),
+    });
+    await until(() =>
+      messages.some((m) => m.type === "pullpage" && m.done === true),
+    );
+    const pages = messages.filter((m) => m.type === "pullpage");
+    assert.ok(messages.some((m) => m.type === "pullsessionchanged"));
+    assert.equal(pages.at(-1)?.pendingChecks, true);
+    assert.equal(pages.flatMap((m) => m.rows as unknown[]).length, 19);
+    assert.ok(
+      pages.every(
+        (page) =>
+          page.requestId === 73 &&
+          Buffer.byteLength(JSON.stringify(page) + "\n") <= 32768,
+      ),
+    );
     client.select("recent", catalogue.recent[0]!.id);
     await until(() =>
       messages.some((m) => m.type === "select" && m.id === "file:///repo"),
     );
     for (const socket of sockets) socket.destroy();
-    await until(() => messages.filter((m) => m.type === "hello").length === 3);
+    await until(() => messages.filter((m) => m.type === "hello").length === 4);
     await until(
       () => messages.filter((m) => m.type === "register").length >= 3,
     );

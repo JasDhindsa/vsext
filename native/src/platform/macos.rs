@@ -19,12 +19,6 @@ extern "C" {
     fn AXUIElementSetAttributeValue(element: CF, attribute: CF, value: CF) -> i32;
     fn AXUIElementPerformAction(element: CF, action: CF) -> i32;
     fn AXUIElementGetPid(element: CF, pid: *mut i32) -> i32;
-    static kAXWindowsAttribute: CF;
-    static kAXTitleAttribute: CF;
-    static kAXFocusedWindowAttribute: CF;
-    static kAXMinimizedAttribute: CF;
-    static kAXMainAttribute: CF;
-    static kAXRaiseAction: CF;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -33,6 +27,7 @@ extern "C" {
     fn CFEqual(a: CF, b: CF) -> bool;
     fn CFArrayGetCount(array: CF) -> isize;
     fn CFArrayGetValueAtIndex(array: CF, index: isize) -> CF;
+    fn CFStringCreateWithCString(allocator: CF, text: *const c_char, encoding: u32) -> CF;
     fn CFStringGetCString(value: CF, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
     static kCFBooleanFalse: CF;
     static kCFBooleanTrue: CF;
@@ -45,9 +40,16 @@ impl Drop for Owned {
         unsafe { CFRelease(self.0) }
     }
 }
-unsafe fn attribute(element: CF, name: CF) -> Option<Owned> {
+// The SDK defines the AX names as CFSTR macros, not exported symbols.
+fn ax_name(name: &CStr) -> Owned {
+    let value = unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x08000100) };
+    assert!(!value.is_null(), "Invalid Accessibility name");
+    Owned(value)
+}
+unsafe fn attribute(element: CF, name: &CStr) -> Option<Owned> {
     let mut value = std::ptr::null();
-    if unsafe { AXUIElementCopyAttributeValue(element, name, &mut value) } == 0 && !value.is_null()
+    if unsafe { AXUIElementCopyAttributeValue(element, ax_name(name).0, &mut value) } == 0
+        && !value.is_null()
     {
         Some(Owned(value))
     } else {
@@ -90,9 +92,9 @@ impl WindowPlatform for NativePlatform {
                 return Err("Window has closed".into());
             }
             let _: i32 =
-                AXUIElementSetAttributeValue(handle, kAXMinimizedAttribute, kCFBooleanFalse);
-            let _: i32 = AXUIElementSetAttributeValue(handle, kAXMainAttribute, kCFBooleanTrue);
-            if AXUIElementPerformAction(handle, kAXRaiseAction) != 0 {
+                AXUIElementSetAttributeValue(handle, ax_name(c"AXMinimized").0, kCFBooleanFalse);
+            let _: i32 = AXUIElementSetAttributeValue(handle, ax_name(c"AXMain").0, kCFBooleanTrue);
+            if AXUIElementPerformAction(handle, ax_name(c"AXRaise").0) != 0 {
                 return Err("Accessibility could not raise this window".into());
             }
             let app: *mut Object = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
@@ -138,11 +140,15 @@ impl NativePlatform {
                 continue;
             }
             let pid: i32 = unsafe { msg_send![app, processIdentifier] };
-            let element = Owned(unsafe { AXUIElementCreateApplication(pid) });
-            let Some(windows) = (unsafe { attribute(element.0, kAXWindowsAttribute) }) else {
+            let application = unsafe { AXUIElementCreateApplication(pid) };
+            if application.is_null() {
+                continue;
+            }
+            let element = Owned(application);
+            let Some(windows) = (unsafe { attribute(element.0, c"AXWindows") }) else {
                 continue;
             };
-            let focused = unsafe { attribute(element.0, kAXFocusedWindowAttribute) };
+            let focused = unsafe { attribute(element.0, c"AXFocusedWindow") };
             for index in 0..unsafe { CFArrayGetCount(windows.0) } {
                 let window = unsafe { CFArrayGetValueAtIndex(windows.0, index) };
                 let existing = self
@@ -158,7 +164,7 @@ impl NativePlatform {
                 });
                 alive.push(key);
                 let mut title = [0i8; 4096];
-                let title = unsafe { attribute(window, kAXTitleAttribute) }
+                let title = unsafe { attribute(window, c"AXTitle") }
                     .and_then(|value| {
                         if unsafe {
                             CFStringGetCString(

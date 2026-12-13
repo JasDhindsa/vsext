@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Default, PartialEq, Eq)]
+pub struct Tracking {
+    pub ahead: u32,
+    pub behind: u32,
+}
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Registration {
     pub id: String,
@@ -12,12 +17,21 @@ pub struct Registration {
     pub uri: Option<String>,
     #[serde(default)]
     pub changes: Option<u32>,
+    pub tracking: Option<Tracking>,
     #[serde(default, rename = "branchCount")]
     pub branch_count: Option<u32>,
     #[serde(default, rename = "assignedPullRequestCount")]
     pub _assigned_pull_request_count: Option<u32>,
     #[serde(default, rename = "pullRequests")]
     pub pull_requests: bool,
+    #[serde(default, rename = "repositoryActions")]
+    pub repository_actions: bool,
+    #[serde(default, rename = "pullPanel")]
+    pub pull_panel: bool,
+    #[serde(default, rename = "reviewRequests")]
+    pub review_requests: bool,
+    #[serde(default, rename = "globalShortcut")]
+    pub global_shortcut: Option<String>,
     #[serde(default, rename = "pullRequestRoots")]
     pub pull_request_roots: Option<Vec<String>>,
     #[serde(default, rename = "pullRequestHandoff")]
@@ -27,8 +41,26 @@ pub struct Registration {
     pub observed_at: u64,
 }
 impl Registration {
+    pub fn same_metadata(&self, other: &Registration) -> bool {
+        let mut previous = self.clone();
+        previous.observed_at = other.observed_at;
+        previous.focused = other.focused;
+        &previous == other
+    }
+    pub fn allows_local_git(&self) -> bool {
+        self.pull_requests
+            && self.uri.as_deref().is_some_and(|uri| {
+                local_uri(uri)
+                    && self
+                        .pull_request_roots
+                        .as_ref()
+                        .is_some_and(|roots| roots.iter().any(|root| same_folder(root, uri)))
+            })
+    }
+
     pub fn valid(&self) -> bool {
         !self.id.is_empty()
+            && self.global_shortcut.as_ref().is_none_or(|s| s.len() <= 256)
             && self.id.len() <= 128
             && !self.name.is_empty()
             && self.name.len() <= 1024
@@ -52,10 +84,13 @@ pub fn valid_pull_roots(roots: &[String]) -> bool {
 }
 
 fn local_uri(uri: &str) -> bool {
-    uri.starts_with("file:///") && reopenable(uri)
+    uri.starts_with("file:///")
+        && !uri.starts_with("file:////")
+        && !uri.contains('\\')
+        && reopenable(uri)
 }
 
-fn same_folder(first: &str, second: &str) -> bool {
+pub fn same_folder(first: &str, second: &str) -> bool {
     if first == second {
         return true;
     }
@@ -82,6 +117,18 @@ pub struct PullReview {
     pub number: u64,
 }
 
+pub fn valid_repository(repository: &str) -> bool {
+    repository.len() <= 201
+        && repository.split_once('/').is_some_and(|(owner, repo)| {
+            [owner, repo].iter().all(|part| {
+                !part.is_empty()
+                    && !matches!(*part, "." | "..")
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+            })
+        })
+}
 impl PullReview {
     pub fn valid(&self) -> bool {
         !self.id.is_empty()
@@ -89,19 +136,7 @@ impl PullReview {
             && self.uri.len() <= 8192
             && local_uri(&self.uri)
             && valid_pull_roots(&self.roots)
-            && self.repository.len() <= 201
-            && self
-                .repository
-                .split_once('/')
-                .is_some_and(|(owner, repo)| {
-                    [owner, repo].iter().all(|part| {
-                        !part.is_empty()
-                            && !matches!(*part, "." | "..")
-                            && part
-                                .bytes()
-                                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-                    })
-                })
+            && valid_repository(&self.repository)
             && self.number > 0
     }
 
@@ -195,20 +230,37 @@ pub struct RecentRepository {
 pub struct History {
     pub repositories: Vec<RecentRepository>,
 }
+impl RecentRepository {
+    pub fn allows_local_git(&self) -> bool {
+        local_uri(&self.uri)
+            && self
+                .pull_request_roots
+                .as_ref()
+                .is_some_and(|roots| roots.iter().any(|u| same_folder(u, &self.uri)))
+    }
+}
+
 impl History {
     pub fn remember(&mut self, registration: &Registration, now: u64) -> bool {
         let Some(uri) = registration.uri.as_ref().filter(|uri| reopenable(uri)) else {
             return false;
         };
-        let existing = self.repositories.iter().position(|repo| &repo.uri == uri);
+        let pull_request_roots = if registration.pull_requests {
+            registration.pull_request_roots.clone()
+        } else {
+            None
+        };
+        let existing = self
+            .repositories
+            .iter()
+            .position(|repo| same_folder(&repo.uri, uri));
         if let Some(index) = existing {
             let old = &self.repositories[index];
-            if !registration.focused
+            if (!registration.focused || (index == 0 && now.saturating_sub(old.last_opened) < 5000))
                 && old.name == registration.name
                 && old.branch == registration.branch
                 && old.detail == registration.detail
-                && (registration.pull_request_roots.is_none()
-                    || old.pull_request_roots == registration.pull_request_roots)
+                && old.pull_request_roots == pull_request_roots
             {
                 return false;
             }
@@ -217,10 +269,8 @@ impl History {
             Some(index) if !registration.focused => self.repositories[index].last_opened,
             _ => now,
         };
-        let pull_request_roots = registration.pull_request_roots.clone().or_else(|| {
-            existing.and_then(|index| self.repositories[index].pull_request_roots.clone())
-        });
-        self.repositories.retain(|repo| &repo.uri != uri);
+        self.repositories
+            .retain(|repo| !same_folder(&repo.uri, uri));
         self.repositories.push(RecentRepository {
             uri: uri.clone(),
             name: registration.name.clone(),
@@ -238,40 +288,41 @@ impl History {
         self.repositories
             .iter()
             .filter(|repo| {
-                !model
-                    .entries
-                    .values()
-                    .any(|entry| entry.registration.uri.as_ref() == Some(&repo.uri))
+                !model.entries.values().any(|entry| {
+                    entry
+                        .registration
+                        .uri
+                        .as_ref()
+                        .is_some_and(|uri| same_folder(uri, &repo.uri))
+                })
             })
             .collect()
     }
 }
 
 pub fn pull_request_roots(model: &Model, history: &History) -> (Vec<String>, Vec<String>) {
-    fn roots<'a>(
-        uri: Option<&'a str>,
-        known: Option<&'a [String]>,
-    ) -> impl Iterator<Item = &'a str> {
-        known
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .chain(uri.filter(|uri| known.is_none() && local_uri(uri)))
-    }
+    // A saved URI alone is not evidence of workspace trust. Only include
+    // roots supplied explicitly by a trusted local extension host.
     let open: BTreeSet<_> = model
         .entries
         .values()
+        .filter(|entry| entry.registration.pull_requests)
         .flat_map(|entry| {
-            roots(
-                entry.registration.uri.as_deref(),
-                entry.registration.pull_request_roots.as_deref(),
-            )
+            entry
+                .registration
+                .pull_request_roots
+                .iter()
+                .flatten()
+                .map(String::as_str)
         })
         .collect();
-    let recent = history
-        .closed(model)
-        .into_iter()
-        .flat_map(|entry| roots(Some(&entry.uri), entry.pull_request_roots.as_deref()));
+    let recent = history.closed(model).into_iter().flat_map(|entry| {
+        entry
+            .pull_request_roots
+            .iter()
+            .flatten()
+            .map(String::as_str)
+    });
     // Keep the scope comfortably below the outbound IPC frame limit.
     let mut bytes = 0;
     let combined: Vec<String> = open
@@ -302,13 +353,29 @@ pub struct RepositoryRow {
     pub branch: String,
     pub active: bool,
     pub changes: Option<u32>,
+    pub tracking: Option<Tracking>,
     #[serde(rename = "branchCount")]
     pub branch_count: Option<u32>,
     #[serde(rename = "lastOpened")]
     pub last_opened: Option<u64>,
+    #[serde(rename = "pinned", serialize_with = "serialize_pinned")]
+    pub pin_order: Option<usize>,
+}
+fn serialize_pinned<S: serde::Serializer>(
+    order: &Option<usize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(order.is_some())
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct SavedGroup {
+    pub name: String,
+    pub members: Vec<RepositoryRow>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Catalogue {
+    #[serde(skip)]
+    pub groups: Vec<SavedGroup>,
     pub open: Vec<RepositoryRow>,
     pub recent: Vec<RepositoryRow>,
     pub assigned_pull_request_count: Option<u32>,
@@ -390,11 +457,8 @@ fn pretty_path(detail: &str) -> String {
         } else {
             candidate.starts_with(&home)
         };
-        if same
-            && (candidate.len() == home.len()
-                || candidate.as_bytes().get(home.len()) == Some(&b'/'))
-        {
-            return format!("~{}", &candidate[home.len()..]);
+        if same && candidate.as_bytes().get(home.len()) == Some(&b'/') {
+            return candidate[home.len()..].to_owned();
         }
     }
     candidate.to_string()
@@ -413,6 +477,8 @@ pub fn catalogue(model: &Model, history: &History, windows: &[NativeWindow]) -> 
                 detail: display_text(&pretty_path(registration.map_or("", |r| &r.detail)), 300),
                 branch: display_text(registration.map_or("", |r| &r.branch), 120),
                 active: window.focused,
+                pin_order: None,
+                tracking: registration.and_then(|r| r.tracking),
                 changes: registration.and_then(|r| r.changes),
                 branch_count: registration.and_then(|r| r.branch_count),
                 last_opened: None,
@@ -435,11 +501,14 @@ pub fn catalogue(model: &Model, history: &History, windows: &[NativeWindow]) -> 
             branch: display_text(&repo.branch, 120),
             active: false,
             changes: None,
+            tracking: None,
             branch_count: None,
+            pin_order: None,
             last_opened: Some(repo.last_opened),
         })
         .collect();
     Catalogue {
+        groups: Vec::new(),
         open,
         recent,
         assigned_pull_request_count: None,
@@ -449,6 +518,21 @@ pub fn catalogue(model: &Model, history: &History, windows: &[NativeWindow]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn home_paths_keep_the_slash_and_literal_tildes_in_folder_names() {
+        let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        else {
+            return;
+        };
+        let home = home.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            pretty_path(&format!("{home}/Desktop/repo~test")),
+            "/Desktop/repo~test"
+        );
+        assert_eq!(pretty_path(&home), home);
+        let sibling = format!("{home}-other/repo");
+        assert_eq!(pretty_path(&sibling), sibling);
+    }
     #[test]
     fn review_matches_encoded_folder_paths_and_rejects_sibling_clones() {
         let review = PullReview {
@@ -495,8 +579,13 @@ mod tests {
             branch: "main".into(),
             uri: None,
             changes: None,
+            tracking: None,
             branch_count: None,
             _assigned_pull_request_count: None,
+            repository_actions: false,
+            pull_panel: false,
+            review_requests: false,
+            global_shortcut: None,
             pull_requests: false,
             pull_request_roots: None,
             pull_request_handoff: false,
@@ -577,6 +666,27 @@ mod tests {
     fn display_labels_strip_controls_and_bound_length() {
         assert_eq!(display_text("a&b\n\t", 240), "a&b");
         assert_eq!(display_text(&"x".repeat(500), 240).len(), 240);
+    }
+    #[test]
+    fn missing_or_revoked_trust_cannot_grant_repository_access() {
+        let mut model = Model::default();
+        let mut history = History::default();
+        let mut r = registration(false, 0);
+        r.uri = Some("file:///project".into());
+        history.remember(&r, 0);
+        assert!(pull_request_roots(&model, &history).0.is_empty());
+        r.pull_requests = true;
+        r.pull_request_roots = Some(vec!["file:///project".into()]);
+        history.remember(&r, 1);
+        assert!(history.repositories[0].allows_local_git());
+        r.pull_requests = false;
+        model.register(1, r.clone(), &[], 2);
+        assert!(pull_request_roots(&model, &history).0.is_empty());
+        history.remember(&r, 2);
+        model.entries.clear();
+        assert!(!history.repositories[0].allows_local_git());
+        assert!(pull_request_roots(&model, &history).0.is_empty());
+        assert!(!history.remember(&r, 3));
     }
     #[test]
     fn history_is_mru_unique_bounded_and_ignores_heartbeats() {

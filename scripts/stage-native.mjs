@@ -22,6 +22,19 @@ export const targets = {
 export function validateBinary(bytes, target) {
   const specification = targets[target];
   if (!specification) throw new Error(`Unsupported target: ${target}`);
+  // A stripped release can retain source locations in Rust panic strings.
+  // Also check UTF-16LE, including paths starting at an odd byte offset.
+  const profilePath =
+    /(?:[a-z]:[\\/]+users[\\/]+|\/(?:users|home)\/)[^\\/\0\r\n]+[\\/]/i;
+  if (
+    profilePath.test(bytes.toString("latin1")) ||
+    profilePath.test(bytes.toString("utf16le")) ||
+    profilePath.test(bytes.toString("utf16le", 1))
+  ) {
+    throw new Error(
+      "Native binary contains a local user path. Rebuild with npm run native:build before packaging.",
+    );
+  }
   const machine = specification[2];
   if (target.startsWith("win32")) {
     if (bytes.length < 64 || bytes.readUInt16LE(0) !== 0x5a4d)
@@ -51,6 +64,18 @@ export function stagedBinary(target) {
       : ["workspace-switcher.exe"]),
   );
 }
+// ic08 stores a 256px PNG directly, so Finder uses the exact Marketplace artwork.
+export function macIcon(png) {
+  if (png.readUInt32BE(16) !== 256 || png.readUInt32BE(20) !== 256)
+    throw new Error("Expected a 256px extension icon");
+  const header = Buffer.alloc(16);
+  header.write("icns");
+  header.writeUInt32BE(16 + png.length, 4);
+  header.write("ic08", 8);
+  header.writeUInt32BE(8 + png.length, 12);
+  return Buffer.concat([header, png]);
+}
+
 export async function stage(target) {
   const specification = targets[target];
   if (!specification)
@@ -86,6 +111,15 @@ export async function stage(target) {
   await chmod(destination, 0o755);
   if (target.startsWith("darwin")) {
     const contents = path.resolve(path.dirname(destination), "..");
+    const resources = path.join(contents, "Resources");
+    const { version } = JSON.parse(
+      await readFile(path.join(root, "extension", "package.json"), "utf8"),
+    );
+    await mkdir(resources, { recursive: true });
+    await writeFile(
+      path.join(resources, "Switcher.icns"),
+      macIcon(await readFile(path.join(root, "extension", "icon.png"))),
+    );
     await writeFile(
       path.join(contents, "Info.plist"),
       `<?xml version="1.0" encoding="UTF-8"?>
@@ -95,8 +129,9 @@ export async function stage(target) {
 <key>CFBundleName</key><string>Workspace Switcher</string>
 <key>CFBundleExecutable</key><string>workspace-switcher</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.22</string>
-<key>CFBundleVersion</key><string>25</string>
+<key>CFBundleIconFile</key><string>Switcher.icns</string>
+<key>CFBundleShortVersionString</key><string>${version}</string>
+<key>CFBundleVersion</key><string>37</string>
 <key>LSUIElement</key><true/>
 <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>

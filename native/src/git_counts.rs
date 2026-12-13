@@ -89,31 +89,22 @@ impl Counts {
         updated
     }
     pub fn remove(&mut self, connection: u64) {
-        self.owners.remove(&connection);
+        if let Some(old) = self.owners.remove(&connection) {
+            if !self.owners.values().any(|o| o.path == old.path) {
+                self.cache.remove(&old.path);
+            }
+        }
     }
 }
 
 pub fn local_directory(registration: &Registration) -> Option<PathBuf> {
-    let path = if let Some(uri) = &registration.uri {
-        let uri = url::Url::parse(uri).ok()?;
-        if uri.scheme() != "file" || uri.host_str().is_some_and(|host| host != "localhost") {
-            return None;
-        }
-        uri.to_file_path().ok()?
-    } else {
-        // Older clients send a local absolute folder path instead of a URI.
-        // Remote labels, workspace-file paths and title-derived names are never queried.
-        let detail = &registration.detail;
-        let detail = if cfg!(windows)
-            && detail.starts_with('/')
-            && detail.as_bytes().get(2) == Some(&b':')
-        {
-            &detail[1..]
-        } else {
-            detail.as_str()
-        };
-        PathBuf::from(detail)
-    };
+    if !registration.allows_local_git() {
+        return None;
+    }
+    let path = url::Url::parse(registration.uri.as_ref()?)
+        .ok()?
+        .to_file_path()
+        .ok()?;
     (path.is_absolute() && path.is_dir()).then_some(path)
 }
 
@@ -127,6 +118,17 @@ pub fn command(path: &Path) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_NAMESPACE")
         .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_CONFIG")
+        .env_remove("WORKSPACE_SWITCHER_AUTH")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .env("GIT_CONFIG_COUNT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -182,6 +184,44 @@ pub fn query(path: &Path) -> GitMetadata {
     GitMetadata { count, branch }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub dirty: bool,
+    pub tracking: Option<crate::model::Tracking>,
+    pub branch: Option<String>,
+}
+impl Status {
+    pub fn read(path: &Path) -> Option<Self> {
+        let bytes = read_git(
+            path,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ],
+        )?;
+        let mut status = Self::default();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            if let Some(name) = line.strip_prefix("# branch.head ") {
+                if name != "(detached)" {
+                    status.branch = Some(name.into())
+                }
+            } else if let Some(counts) = line.strip_prefix("# branch.ab +") {
+                if let Some((ahead, behind)) = counts.split_once(" -") {
+                    status.tracking = Some(crate::model::Tracking {
+                        ahead: ahead.parse().ok()?,
+                        behind: behind.parse().ok()?,
+                    });
+                }
+            } else if !line.starts_with('#') && !line.is_empty() {
+                status.dirty = true
+            }
+        }
+        Some(status)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,8 +233,13 @@ mod tests {
             branch: "main".into(),
             uri: None,
             changes: None,
+            tracking: None,
             branch_count: None,
             _assigned_pull_request_count: None,
+            repository_actions: false,
+            pull_panel: false,
+            review_requests: false,
+            global_shortcut: None,
             pull_requests: false,
             pull_request_roots: None,
             pull_request_handoff: false,
@@ -208,6 +253,12 @@ mod tests {
         let mut registration = registration(path.to_string_lossy().into_owned());
         let mut counts = Counts::default();
         let mut model = Model::default();
+        assert_eq!(counts.register(1, &mut registration), None);
+        let uri = url::Url::from_directory_path(&path).unwrap().to_string();
+        registration.uri = Some(uri.clone());
+        registration.pull_request_roots = Some(vec![uri]);
+        assert_eq!(counts.register(1, &mut registration), None);
+        registration.pull_requests = true;
         assert_eq!(counts.register(1, &mut registration), Some(path.clone()));
         model.register(1, registration.clone(), &[], 0);
         assert!(counts.finish(
@@ -249,15 +300,8 @@ mod tests {
         ));
         std::fs::create_dir(&path).unwrap();
         let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .current_dir(&path)
-                .env("GIT_CONFIG_COUNT", "0")
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(status.success());
+            crate::branches::run(&path, args)
+                .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
         };
         assert_eq!(query(&path).count, None);
         git(&["init", "--initial-branch=main"]);
@@ -278,6 +322,28 @@ mod tests {
         git(&["tag", "v1"]);
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         assert_eq!(query(&path).count, Some(2));
+        git(&["remote", "add", "origin", "."]);
+        git(&["branch", "--set-upstream-to=origin/main", "main"]);
+        git(&[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "outgoing",
+        ]);
+        let ahead = Status::read(&path).unwrap();
+        assert_eq!(ahead.tracking.unwrap().ahead, 1);
+        assert!(!ahead.dirty);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["switch", "feature/test"]);
+        git(&["branch", "--set-upstream-to=origin/main", "feature/test"]);
+        std::fs::write(path.join("new.txt"), "new").unwrap();
+        let behind = Status::read(&path).unwrap();
+        assert!(behind.dirty);
+        assert_eq!(behind.tracking.unwrap().behind, 1);
         // Only remove the unique fixture directory created by this test.
         let root = std::env::temp_dir().canonicalize().unwrap();
         let fixture = path.canonicalize().unwrap();

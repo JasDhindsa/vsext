@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import * as net from "node:net";
 import * as fs from "node:fs/promises";
 import { spawn, execFile } from "node:child_process";
@@ -14,20 +15,29 @@ import {
   CompanionAction,
   parseCatalogue,
   parsePullReview,
+  PanelResult,
+  PullKey,
   PullReview,
 } from "./protocol";
 
 const run = promisify(execFile);
 // All profiles and stable extension versions share this per-login runtime directory.
 export async function runtimeDirectory(testRoot?: string): Promise<string> {
+  const system32 = path.join(
+    process.env.SystemRoot ?? "C:\\Windows",
+    "System32",
+  );
   let session: string;
   if (process.platform === "win32") {
-    const { stdout } = await run("powershell.exe", [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "[System.Diagnostics.Process]::GetCurrentProcess().SessionId",
-    ]);
+    const { stdout } = await run(
+      path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe"),
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[System.Diagnostics.Process]::GetCurrentProcess().SessionId",
+      ],
+    );
     session = stdout.trim();
     if (!/^\d+$/.test(session))
       throw new Error("Cannot identify desktop session");
@@ -37,15 +47,29 @@ export async function runtimeDirectory(testRoot?: string): Promise<string> {
     ".native-workspace-switcher",
     session,
   );
+  const parent = path.dirname(dir);
+  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+  const base = await fs.lstat(parent);
+  if (
+    !base.isDirectory() ||
+    base.isSymbolicLink() ||
+    (process.platform !== "win32" && base.uid !== process.getuid?.())
+  )
+    throw new Error("Unsafe runtime parent");
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const stat = await fs.lstat(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory())
     throw new Error("Unsafe runtime directory");
   if (process.platform === "win32") {
-    const { stdout } = await run("whoami.exe", ["/user", "/fo", "csv", "/nh"]);
+    const { stdout } = await run(path.join(system32, "whoami.exe"), [
+      "/user",
+      "/fo",
+      "csv",
+      "/nh",
+    ]);
     const sid = stdout.match(/S-1-\d+(?:-\d+)+/)?.[0];
     if (!sid) throw new Error("Cannot identify current user");
-    await run("icacls.exe", [
+    await run(path.join(system32, "icacls.exe"), [
       dir,
       "/inheritance:r",
       "/grant:r",
@@ -126,17 +150,23 @@ export class CompanionClient {
           host: "127.0.0.1",
           port: endpoint.port,
         });
+        if (this.stopped) {
+          socket.destroy();
+          return reject(new Error("Client stopped"));
+        }
         this.socket = socket;
         socket.setEncoding("utf8");
         let buffer = "";
-        socket.setTimeout(5000);
+        const handshake = setTimeout(
+          () => socket.destroy(new Error("Companion handshake timed out")),
+          5000,
+        );
         socket.on("connect", () =>
           this.send({ type: "hello", version: VERSION, token: endpoint.token }),
         );
-        socket.on("timeout", () =>
-          socket.destroy(new Error("Companion handshake timed out")),
-        );
+        socket.once("close", () => clearTimeout(handshake));
         socket.on("data", (data) => {
+          if (this.stopped || this.socket !== socket) return;
           buffer += data.toString("utf8");
           if (Buffer.byteLength(buffer) > 1024 * 1024) {
             socket.destroy();
@@ -151,15 +181,31 @@ export class CompanionClient {
                 type: string;
                 action?: string;
                 features?: string[];
+                proof?: string;
                 version?: string;
                 requestId?: number;
                 uri?: string;
                 message?: string;
                 reviewId?: string;
                 review?: unknown;
+                pull?: PullKey;
                 reveal?: boolean;
               };
               if (message.type === "ready") {
+                // A stale endpoint may point at a reused port. Require an independent
+                // server secret before sending any registration data or accepting actions.
+                if (
+                  endpoint.proof &&
+                  (typeof message.proof !== "string" ||
+                    !/^[a-f0-9]{64}$/.test(message.proof) ||
+                    !timingSafeEqual(
+                      Buffer.from(endpoint.proof, "hex"),
+                      Buffer.from(message.proof, "hex"),
+                    ))
+                ) {
+                  socket.destroy(new Error("Companion identity check failed"));
+                  return;
+                }
                 if (
                   !message.features?.includes("popover") ||
                   companionNeedsUpgrade(message.version)
@@ -173,8 +219,12 @@ export class CompanionClient {
                   );
                   return;
                 }
+                if (!endpoint.proof) {
+                  socket.destroy(new Error("Missing companion proof"));
+                  return;
+                }
                 this.authenticated = true;
-                socket.setTimeout(0);
+                clearTimeout(handshake);
                 this.backoff = 500;
                 this.sendMetadata(false);
                 this.action({ action: "refresh" });
@@ -208,6 +258,8 @@ export class CompanionClient {
                 }
                 this.action({
                   action: message.action,
+                  requestId: message.requestId,
+                  pull: message.pull,
                   uri: message.uri,
                   message: message.message,
                   reviewId: message.reviewId,
@@ -228,12 +280,12 @@ export class CompanionClient {
           this.schedule();
         });
       });
-    } catch (error) {
-      this.log(String(error));
+    } catch {
+      this.log("Companion unavailable. Retrying connection.");
       try {
         await this.launch();
-      } catch (launchError) {
-        this.log(String(launchError));
+      } catch {
+        this.log("Could not start the companion.");
       }
       this.schedule();
     } finally {
@@ -255,14 +307,14 @@ export class CompanionClient {
     if (this.stopped || Date.now() - this.lastLaunch < 10_000) return;
     this.lastLaunch = Date.now();
     await fs.access(this.executable);
+    if (this.stopped) return;
     const child = spawn(this.executable, ["--runtime", this.dir], {
+      cwd: path.dirname(this.executable),
       detached: true,
       stdio: "ignore",
       windowsHide: true,
     });
-    child.on("error", (error) =>
-      this.log(`Companion launch failed: ${error.message}`),
-    );
+    child.on("error", () => this.log("Companion launch failed."));
     child.unref();
   }
   restart(): void {
@@ -289,9 +341,31 @@ export class CompanionClient {
       throw new Error("The companion is reconnecting. Try again in a moment.");
     this.send({ type: "select", kind, id });
   }
-  publishPullCount(revision: number, count: number | undefined): void {
-    if (this.authenticated)
-      this.send({ type: "pullcount", revision, count: count ?? null });
+  pullSessionChanged(): void {
+    if (this.authenticated) this.send({ type: "pullsessionchanged" });
+  }
+  publishPanel(requestId: number, result: PanelResult): void {
+    if (!this.authenticated) return;
+    // Keep frames under 32 KiB even with escaped UTF-8 titles.
+    const { rows, notice, signIn } = result;
+    for (let i = 0; i < rows.length; i += 8) {
+      this.send({
+        type: "pullpage",
+        requestId,
+        rows: rows.slice(i, i + 8),
+        done: false,
+      });
+    }
+    this.send({
+      type: "pullpage",
+      requestId,
+      rows: [],
+      done: true,
+      notice,
+      signIn,
+      pendingChecks: result.pendingChecks,
+      retryable: result.retryable,
+    });
   }
   routePullReview(review: PullReview): void {
     if (!this.authenticated)

@@ -43,7 +43,14 @@ pub fn load(directory: &Path) -> History {
     read().unwrap_or_default()
 }
 pub fn save(directory: &Path, history: &History) -> std::io::Result<()> {
-    let pending = directory.join("recent.pending");
+    save_json(directory, "recent", &history.repositories)
+}
+pub fn save_json(
+    directory: &Path,
+    name: &str,
+    value: &impl serde::Serialize,
+) -> std::io::Result<()> {
+    let pending = directory.join(format!("{name}.pending"));
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -53,10 +60,10 @@ pub fn save(directory: &Path, history: &History) -> std::io::Result<()> {
     }
     let _ = fs::remove_file(&pending);
     let mut file = options.open(&pending)?;
-    file.write_all(serde_json::to_string(&history.repositories)?.as_bytes())?;
+    file.write_all(serde_json::to_string(value)?.as_bytes())?;
     file.sync_all()?;
     drop(file);
-    let destination = directory.join("recent.json");
+    let destination = directory.join(format!("{name}.json"));
     fs::rename(pending, destination)
 }
 
