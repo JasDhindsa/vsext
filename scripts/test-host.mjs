@@ -5,6 +5,8 @@ import { root } from "./stage-native.mjs";
 import { downloadAndUnzipVSCode } from "@vscode/test-electron";
 
 const sandbox = path.join(root, ".tools", "vscode-test");
+const extensionPath =
+  process.env.SWITCHER_TEST_EXTENSION ?? path.join(root, "extension");
 const executable =
   process.argv[2] ??
   (await downloadAndUnzipVSCode({ cachePath: path.join(sandbox, "runtime") }));
@@ -23,7 +25,7 @@ const child = spawn(
     path.join(sandbox, "profile"),
     "--extensions-dir",
     path.join(sandbox, "extensions"),
-    `--extensionDevelopmentPath=${path.join(root, "extension")}`,
+    `--extensionDevelopmentPath=${extensionPath}`,
     `--extensionTestsPath=${path.join(root, "extension", "dist-test", "test", "host.js")}`,
     "--skip-welcome",
     "--skip-release-notes",

@@ -54,8 +54,31 @@ jobs:
         if: matrix.target == 'darwin-arm64'
         timeout-minutes: 5
         run: node scripts/smoke-native.mjs "$RUNNER_TEMP/check-app/extension/native/Workspace Switcher.app/Contents/MacOS/workspace-switcher"
-      - run: node scripts/smoke-native.mjs target/${{ matrix.triple }}/release/workspace-switcher.exe --idle
+      # Hosted Windows may only expose OpenGL 1.1. Keep Mesa in the disposable
+      # test installation so the uploaded VSIX stays identical to the build.
+      - name: Prepare Windows test installation with software OpenGL
         if: matrix.target == 'win32-x64'
+        shell: pwsh
+        run: |
+          $testRoot = Join-Path $env:RUNNER_TEMP 'switcher-test'
+          $vsix = (Resolve-Path 'dist/workspace-switcher-win32-x64.vsix').Path
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($vsix, $testRoot)
+          $extension = Join-Path $testRoot 'extension'
+          $archive = Join-Path $testRoot 'mesa.7z'
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.1/mesa3d-26.3.1-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile $archive -MaximumRetryCount 2
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1') {
+            throw 'Mesa archive checksum mismatch'
+          }
+          & "$env:SystemRoot/System32/tar.exe" -xf $archive -C $testRoot x64/opengl32.dll x64/libgallium_wgl.dll
+          if ($LASTEXITCODE) { throw 'Mesa extraction failed' }
+          Copy-Item -LiteralPath "$testRoot/x64/opengl32.dll","$testRoot/x64/libgallium_wgl.dll" -Destination "$extension/native"
+          "GALLIUM_DRIVER=llvmpipe" >> $env:GITHUB_ENV
+          "SWITCHER_TEST_EXTENSION=$extension" >> $env:GITHUB_ENV
+      - name: Smoke test the extracted Windows companion
+        if: matrix.target == 'win32-x64'
+        timeout-minutes: 5
+        run: node scripts/smoke-native.mjs "$env:SWITCHER_TEST_EXTENSION/native/workspace-switcher.exe" --idle
       - run: node scripts/test-host.mjs
         if: matrix.target == 'win32-x64'
       - uses: actions/upload-artifact@v4
