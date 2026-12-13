@@ -2,7 +2,8 @@ import { spawn, execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import net from "node:net";
+import { once } from "node:events";
+import { connectLoopback } from "./smoke-connection.mjs";
 import assert from "node:assert/strict";
 
 const executable = path.resolve(
@@ -10,25 +11,38 @@ const executable = path.resolve(
     "target/x86_64-pc-windows-msvc/release/workspace-switcher.exe",
 );
 const dir = await mkdtemp(path.join(os.tmpdir(), "workspace-switcher-smoke-"));
-let stderr = "";
+let phase = "initial startup";
+const diagnostics = new Map();
 const launch = (runtime = dir) => {
   const child = spawn(executable, ["--runtime", runtime], {
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["ignore", "ignore", "pipe"],
     windowsHide: true,
   });
-  child.stderr.on("data", (chunk) => {
-    stderr += chunk;
+  const info = { phase, stderr: "", error: null };
+  diagnostics.set(child, info);
+  child.once("error", (error) => {
+    info.error = error;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => {
+    info.stderr = (info.stderr + chunk).slice(-8192);
   });
   return child;
 };
 let child = launch();
 let unregistered;
+const checkAlive = () => {
+  const { error } = diagnostics.get(child);
+  if (error) throw error;
+  if (child.exitCode !== null || child.signalCode !== null)
+    throw new Error(`Companion exited unexpectedly during ${phase}`);
+};
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const waitFor = async (predicate, timeout = 10000) => {
+const waitFor = async (predicate, timeout = 10000, expectExit = false) => {
   const deadline = Date.now() + timeout;
   while (!(await predicate())) {
+    if (!expectExit) checkAlive();
     if (Date.now() > deadline)
-      throw new Error(`Smoke test timed out: ${stderr}`);
+      throw new Error(`Smoke test timed out during ${phase}`);
     await delay(25);
   }
 };
@@ -47,10 +61,7 @@ const readEndpoint = async (oldToken) =>
     }
   });
 const connect = async (token, ready = true) => {
-  const socket = net.createConnection({
-    host: "127.0.0.1",
-    port: endpoint.port,
-  });
+  const socket = await connectLoopback(endpoint.port, checkAlive);
   sockets.push(socket);
   inbox.set(socket, []);
   socket.setEncoding("utf8");
@@ -64,16 +75,12 @@ const connect = async (token, ready = true) => {
     }
   });
   socket.on("error", () => {});
-  await new Promise((resolve, reject) => {
-    socket.once("connect", resolve);
-    socket.once("error", reject);
-  });
   socket.write(JSON.stringify({ type: "hello", version: 1, token }) + "\n");
-  if (ready)
-    await waitFor(() =>
-      inbox.get(socket).some((message) => message.type === "ready"),
-    );
   if (ready) {
+    await waitFor(() => {
+      if (socket.destroyed) throw new Error("Companion closed before ready");
+      return inbox.get(socket).some((message) => message.type === "ready");
+    });
     assert.match(endpoint.proof, /^[a-f0-9]{64}$/);
     assert.ok(endpoint.proof !== endpoint.token);
     assert.ok(
@@ -100,13 +107,19 @@ try {
     stdio: "ignore",
     windowsHide: true,
   });
-  assert.equal(
-    await new Promise((resolve) => duplicate.once("exit", resolve)),
-    0,
-  );
+  try {
+    const [duplicateExit] = await once(duplicate, "exit", {
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(duplicateExit, 0);
+  } finally {
+    if (duplicate.pid && duplicate.exitCode === null && duplicate.signalCode === null)
+      duplicate.kill();
+  }
   const rejected = await connect("0".repeat(64), false);
   await waitFor(() => rejected.destroyed);
   const owner = await connect(endpoint.token);
+  phase = "workspace and PR checks";
   owner.write(
     JSON.stringify({
       type: "register",
@@ -348,9 +361,11 @@ try {
   );
   destination.destroy();
   const oldToken = endpoint.token;
+  phase = "restart shutdown";
   observer.write('{"type":"restart"}\n');
-  await waitFor(() => child.exitCode !== null);
+  await waitFor(() => child.exitCode !== null, 10000, true);
   assert.equal(child.exitCode, 0);
+  phase = "restart startup";
   child = launch();
   await readEndpoint(oldToken);
   const restored = await connect(endpoint.token);
@@ -365,6 +380,7 @@ try {
     [],
   );
   if (process.argv.includes("--idle")) {
+    phase = "idle checks";
     if (process.platform === "win32") {
       // A hidden window can leave the event loop polling without rendering
       // any more frames. Check process CPU as well as frame count.
@@ -431,6 +447,7 @@ try {
     const emptyDir = await mkdtemp(path.join(dir, "empty-"));
     const disconnected = performance.now();
     restored.end();
+    phase = "idle shutdown";
     unregistered = launch(emptyDir);
     let firstExit;
     const recordExit = () => (firstExit ??= performance.now());
@@ -439,25 +456,44 @@ try {
     await waitFor(
       () => child.exitCode !== null && unregistered.exitCode !== null,
       55000,
+      true,
     );
     assert.equal(unregistered.exitCode, 0);
     const elapsed = Math.round(firstExit - disconnected);
     assert.ok(
       elapsed >= 44000,
-      `Expected a 45-second idle grace period, got ${elapsed} ms (exit ${child.exitCode}). ${stderr}`,
+      `Expected a 45-second idle grace period, got ${elapsed} ms (exit ${child.exitCode}).`,
     );
   } else {
     restored.write('{"type":"restart"}\n');
-    await waitFor(() => child.exitCode !== null);
+    phase = "final shutdown";
+    await waitFor(() => child.exitCode !== null, 10000, true);
   }
   assert.equal(child.exitCode, 0);
   console.log(
     "Native smoke passed: single instance, authentication, Open/Recent separation, shared PR count, PR window handoff, reopen dispatch, persisted history, clear history, shutdown.",
   );
+} catch (error) {
+  console.error(`Native smoke failed during ${phase}`);
+  for (const [proc, info] of diagnostics) {
+    const status = `pid=${proc.pid ?? "none"} exit=${proc.exitCode ?? "none"} signal=${proc.signalCode ?? "none"}`;
+    const stderr = info.stderr.trim() || "(empty)";
+    console.error(`Companion launched during ${info.phase}: ${status}\nstderr: ${stderr}`);
+    if (process.env.GITHUB_ACTIONS === "true" && (proc === child || proc === unregistered)) {
+      const summary = `${phase}: ${status}, stderr: ${stderr.slice(-1024)}`
+        .replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+      console.error(`::error title=Native smoke test::${summary}`);
+    }
+  }
+  throw error;
 } finally {
   for (const socket of sockets) socket.destroy();
   for (const process of [child, unregistered]) {
-    if (process && process.exitCode === null && process.signalCode === null) {
+    if (
+      process?.pid &&
+      process.exitCode === null &&
+      process.signalCode === null
+    ) {
       process.kill();
       await new Promise((resolve) => process.once("exit", resolve));
     }
