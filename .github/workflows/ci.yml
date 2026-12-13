@@ -35,7 +35,7 @@ jobs:
       - run: npm run lint
       - run: npm run format:check
       - run: npm test
-      - run: node --test scripts/stage-native.test.mjs scripts/check-release.test.mjs
+      - run: node --test scripts/stage-native.test.mjs scripts/check-release.test.mjs scripts/smoke-connection.test.mjs
       - run: cargo fmt --check
       - run: cargo clippy --locked --target ${{ matrix.triple }} -- -D warnings
       - run: cargo test --locked

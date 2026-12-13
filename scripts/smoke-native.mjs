@@ -113,7 +113,11 @@ try {
     });
     assert.equal(duplicateExit, 0);
   } finally {
-    if (duplicate.pid && duplicate.exitCode === null && duplicate.signalCode === null)
+    if (
+      duplicate.pid &&
+      duplicate.exitCode === null &&
+      duplicate.signalCode === null
+    )
       duplicate.kill();
   }
   const rejected = await connect("0".repeat(64), false);
@@ -478,10 +482,17 @@ try {
   for (const [proc, info] of diagnostics) {
     const status = `pid=${proc.pid ?? "none"} exit=${proc.exitCode ?? "none"} signal=${proc.signalCode ?? "none"}`;
     const stderr = info.stderr.trim() || "(empty)";
-    console.error(`Companion launched during ${info.phase}: ${status}\nstderr: ${stderr}`);
-    if (process.env.GITHUB_ACTIONS === "true" && (proc === child || proc === unregistered)) {
+    console.error(
+      `Companion launched during ${info.phase}: ${status}\nstderr: ${stderr}`,
+    );
+    if (
+      process.env.GITHUB_ACTIONS === "true" &&
+      (proc === child || proc === unregistered)
+    ) {
       const summary = `${phase}: ${status}, stderr: ${stderr.slice(-1024)}`
-        .replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+        .replaceAll("%", "%25")
+        .replaceAll("\r", "%0D")
+        .replaceAll("\n", "%0A");
       console.error(`::error title=Native smoke test::${summary}`);
     }
   }
