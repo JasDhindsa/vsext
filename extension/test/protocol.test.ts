@@ -11,7 +11,7 @@ test("older clients do not downgrade a newer compatible companion", () => {
   assert.equal(companionNeedsUpgrade(undefined), true);
   assert.equal(companionNeedsUpgrade("0.3.33"), true);
   assert.equal(companionNeedsUpgrade(COMPANION_VERSION), false);
-  assert.equal(companionNeedsUpgrade("0.4.0"), false);
+  assert.equal(companionNeedsUpgrade("1.1.0"), false);
 });
 test("companion version tracks the packaged extension version", () => {
   assert.equal(COMPANION_VERSION, require("../../package.json").version);

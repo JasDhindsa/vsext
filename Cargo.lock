@@ -4400,7 +4400,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-switcher"
-version = "0.3.34"
+version = "1.0.0"
 dependencies = [
  "eframe",
  "fs2",

@@ -1,6 +1,6 @@
 [package]
 name = "workspace-switcher"
-version = "0.3.34"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 
@@ -25,4 +25,3 @@ windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dw
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
 libc = "0.2"
-

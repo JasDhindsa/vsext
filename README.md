@@ -1,6 +1,39 @@
 # Native Workspace Switcher
 
-A TypeScript VS Code extension and a small Rust companion that switches **existing** VS Code windows from the Windows system tray or macOS menu bar. No Electron, webviews, external service, or telemetry. The companion is included in each platform-specific VSIX.
+Switch between your open VS Code projects in one click—from the Windows system tray or macOS menu bar. Native Workspace Switcher keeps your existing windows available, remembers recent repositories, and puts search, Git status, saved workspaces, and pull requests in one fast popover.
+
+![Workspace Switcher showing open and recent repositories](docs/screenshots/switcher-overview.png)
+
+*Open and recent repositories from the native menu bar popover.*
+
+![Workspace Switcher filtering repositories by branch](docs/screenshots/switcher-search.png)
+
+*Search repositories by branch, path, status, or name without leaving your workflow.*
+
+## Why you’ll like it
+
+- **Instant window switching** — focus an existing VS Code window without hunting through the OS window list.
+- **Native on Windows and macOS** — a system tray or menu bar companion with a lightweight VS Code extension.
+- **Search everywhere** — find repositories by name, branch, path, Git status, pin, or pull request.
+- **Recent repositories and saved workspaces** — reopen projects quickly and group related repositories together.
+- **Git-aware workflow** — see branches, changed files, ahead/behind counts, and switch local branches safely.
+- **Optional GitHub pull requests** — browse assigned and review-requested PRs without leaving the switcher.
+- **Keyboard-first** — use `Alt+Space` on Windows or `Option+Space` on macOS, with configurable shortcuts.
+
+The extension includes its native companion in each platform-specific VSIX. It does not use Electron, webviews, an external background service, or telemetry.
+
+## Install
+
+Install the VSIX matching your operating system and CPU from **Extensions: Install from VSIX**. The companion is bundled, so you do not need Rust, Node.js, or a separate background service.
+
+On macOS, enable the bundled companion under **System Settings → Privacy & Security → Accessibility**, then restart the companion from the extension command palette. Windows users can enable the companion directly from the first-run prompt.
+
+## Quick start
+
+1. Run **Workspace Switcher: Enable Native Integration**.
+2. Press `Alt+Space` on Windows or `Option+Space` on macOS.
+3. Select a repository to focus its existing VS Code window.
+4. Use the search field, saved workspaces, or right-click menus to manage larger project sets.
 
 This is an MVP for real desktop testing. See [architecture and limitations](docs/ARCHITECTURE.md), [release procedures](docs/DISTRIBUTION.md), and the [validation record](docs/VALIDATION.md). Signing and interactive platform acceptance are release gates, not claims made by this source tree.
 

@@ -1,5 +1,5 @@
 export const VERSION = 1;
-export const COMPANION_VERSION = "0.3.34";
+export const COMPANION_VERSION = "1.0.0";
 export function companionNeedsUpgrade(version: unknown): boolean {
   if (typeof version !== "string" || !/^\d+\.\d+\.\d+$/.test(version))
     return true;
