@@ -91,12 +91,6 @@ impl WindowPlatform for NativePlatform {
             if AXUIElementGetPid(handle, &mut pid) != 0 {
                 return Err("Window has closed".into());
             }
-            let _: i32 =
-                AXUIElementSetAttributeValue(handle, ax_name(c"AXMinimized").0, kCFBooleanFalse);
-            let _: i32 = AXUIElementSetAttributeValue(handle, ax_name(c"AXMain").0, kCFBooleanTrue);
-            if AXUIElementPerformAction(handle, ax_name(c"AXRaise").0) != 0 {
-                return Err("Accessibility could not raise this window".into());
-            }
             let app: *mut Object = msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
             if app.is_null() {
                 return Err("VS Code has exited".into());
@@ -105,6 +99,22 @@ impl WindowPlatform for NativePlatform {
             let activated: bool = msg_send![app, activateWithOptions: 2usize];
             if !activated {
                 return Err("macOS declined activation".into());
+            }
+            // AppKit must be brought forward before AX state changes. During a
+            // Space switch macOS otherwise reports kAXErrorCannotComplete.
+            if AXUIElementSetAttributeValue(
+                handle,
+                ax_name(c"AXMinimized").0,
+                kCFBooleanFalse,
+            ) != 0
+            {
+                return Err("Accessibility could not restore this window".into());
+            }
+            if AXUIElementSetAttributeValue(handle, ax_name(c"AXMain").0, kCFBooleanTrue) != 0 {
+                return Err("Accessibility could not activate this window".into());
+            }
+            if AXUIElementPerformAction(handle, ax_name(c"AXRaise").0) != 0 {
+                return Err("Accessibility could not raise this window".into());
             }
         }
         Ok(())
@@ -122,6 +132,11 @@ impl NativePlatform {
         let workspace: *mut Object = unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] };
         let apps: *mut Object = unsafe { msg_send![workspace, runningApplications] };
         let front: *mut Object = unsafe { msg_send![workspace, frontmostApplication] };
+        let front_pid: i32 = if front.is_null() {
+            0
+        } else {
+            unsafe { msg_send![front, processIdentifier] }
+        };
         let count: usize = unsafe { msg_send![apps, count] };
         let mut result = Vec::new();
         let mut alive = Vec::new();
@@ -187,7 +202,7 @@ impl NativePlatform {
                 result.push(NativeWindow {
                     id: key.to_string(),
                     title,
-                    focused: app == front
+                    focused: pid == front_pid
                         && focused
                             .as_ref()
                             .is_some_and(|focused| unsafe { CFEqual(focused.0, window) }),

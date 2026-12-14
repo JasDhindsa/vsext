@@ -93,6 +93,8 @@ export class CompanionClient {
   private metadata?: WorkspaceMetadata;
   private backoff = 500;
   private lastLaunch = 0;
+  private forceLaunch = false;
+  private restartPending = false;
   private nextRequest = 0;
   private pending = new Map<
     number,
@@ -135,6 +137,8 @@ export class CompanionClient {
   private async connect(): Promise<void> {
     if (this.stopped || this.connecting) return;
     this.connecting = true;
+    const forceLaunch = this.forceLaunch;
+    this.forceLaunch = false;
     try {
       let endpoint;
       try {
@@ -142,7 +146,7 @@ export class CompanionClient {
           await fs.readFile(path.join(this.dir, "endpoint.json"), "utf8"),
         );
       } catch {
-        await this.launch();
+        await this.launch(forceLaunch);
         throw new Error("Waiting for companion");
       }
       await new Promise<void>((resolve, reject) => {
@@ -274,16 +278,19 @@ export class CompanionClient {
         });
         socket.on("error", reject);
         socket.on("close", () => {
+          const restarting = this.restartPending;
+          this.restartPending = false;
           this.authenticated = false;
           this.rejectPending();
           reject(new Error("Companion disconnected"));
-          this.schedule();
+          if (restarting) this.forceLaunch = true;
+          this.schedule(restarting ? 250 : undefined);
         });
       });
     } catch {
       this.log("Companion unavailable. Retrying connection.");
       try {
-        await this.launch();
+        await this.launch(forceLaunch);
       } catch {
         this.log("Could not start the companion.");
       }
@@ -292,19 +299,17 @@ export class CompanionClient {
       this.connecting = false;
     }
   }
-  private schedule(): void {
+  private schedule(delay = this.backoff + Math.random() * 250): void {
     if (this.stopped || this.retry) return;
-    this.retry = setTimeout(
-      () => {
-        this.retry = undefined;
-        void this.connect();
-      },
-      this.backoff + Math.random() * 250,
-    );
+    this.retry = setTimeout(() => {
+      this.retry = undefined;
+      void this.connect();
+    }, delay);
     this.backoff = Math.min(this.backoff * 2, 30_000);
   }
-  private async launch(): Promise<void> {
-    if (this.stopped || Date.now() - this.lastLaunch < 10_000) return;
+  private async launch(force = false): Promise<void> {
+    if (this.stopped || (!force && Date.now() - this.lastLaunch < 10_000))
+      return;
     this.lastLaunch = Date.now();
     await fs.access(this.executable);
     if (this.stopped) return;
@@ -318,8 +323,11 @@ export class CompanionClient {
     child.unref();
   }
   restart(): void {
-    if (this.authenticated) this.send({ type: "restart" });
-    else void this.connect();
+    if (this.authenticated) {
+      this.restartPending = true;
+      this.send({ type: "restart" });
+      this.socket?.end();
+    } else void this.connect();
   }
   list(): Promise<Catalogue> {
     if (!this.authenticated)
