@@ -7,7 +7,7 @@
   "publisher": "workspace-switcher",
   "license": "MIT",
   "engines": {"vscode": "^1.95.0"},
-  "categories": ["Productivity", "Other"],
+  "categories": ["Other"],
   "keywords": ["workspace switcher", "workspace manager", "window switcher", "project switcher", "menu bar", "system tray", "macos", "windows", "git", "pull requests"],
   "homepage": "https://github.com/JasDhindsa/workspace-switcher#readme",
   "repository": {"type": "git", "url": "https://github.com/JasDhindsa/workspace-switcher.git"},
