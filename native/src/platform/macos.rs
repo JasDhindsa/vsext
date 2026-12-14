@@ -102,11 +102,7 @@ impl WindowPlatform for NativePlatform {
             }
             // AppKit must be brought forward before AX state changes. During a
             // Space switch macOS otherwise reports kAXErrorCannotComplete.
-            if AXUIElementSetAttributeValue(
-                handle,
-                ax_name(c"AXMinimized").0,
-                kCFBooleanFalse,
-            ) != 0
+            if AXUIElementSetAttributeValue(handle, ax_name(c"AXMinimized").0, kCFBooleanFalse) != 0
             {
                 return Err("Accessibility could not restore this window".into());
             }
