@@ -4,11 +4,11 @@ Switch between your open VS Code projects in one click—from the Windows system
 
 ![Workspace Switcher showing open and recent repositories](docs/screenshots/switcher-overview.png)
 
-*Open and recent repositories from the native menu bar popover.*
+_Open and recent repositories from the native menu bar popover._
 
 ![Workspace Switcher filtering repositories by branch](docs/screenshots/switcher-search.png)
 
-*Search repositories by branch, path, status, or name without leaving your workflow.*
+_Search repositories by branch, path, status, or name without leaving your workflow._
 
 ## Why you’ll like it
 
